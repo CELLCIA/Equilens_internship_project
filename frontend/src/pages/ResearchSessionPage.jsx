@@ -335,9 +335,9 @@ export default function ResearchSessionPage() {
           {(supervisorInfo || (task.execution_plan && task.execution_plan.length > 0)) && (
             <section className="supervisor-panel">
               <div className="supervisor-panel-head">
-                <div className="sac-title">
+                <div className="sac-title sup-head-title">
                   <GitBranch size={17} />
-                  <strong>LangGraph Supervisor Orchestration</strong>
+                  <strong>LangGraph Supervisor Orchestration</strong>{' '}
                   <span className={`status-pill mini ${
                     (supervisorInfo?.supervisor_status || task.supervisor_status) === 'completed'
                       ? 'completed'
@@ -367,11 +367,14 @@ export default function ResearchSessionPage() {
               {(supervisorInfo?.execution_plan || task.execution_plan || []).length > 0 && (
                 <div className="supervisor-plan-pills">
                   <span className="muted-caption">Execution Plan:</span>
-                  {(supervisorInfo?.execution_plan || task.execution_plan || []).map((stepName) => (
-                    <span key={stepName} className="sup-plan-chip">
-                      {stepName.replace(/_/g, ' ')}
-                    </span>
-                  ))}
+                  <div className="sup-plan-row">
+                    {(supervisorInfo?.execution_plan || task.execution_plan || []).map((stepName, idx, arr) => (
+                      <span key={stepName} className="sup-plan-item">
+                        <span className="sup-plan-chip">{stepName.replace(/_/g, ' ')}</span>
+                        {idx < arr.length - 1 && <span className="sup-plan-sep" aria-hidden="true"> → </span>}
+                      </span>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -466,7 +469,7 @@ export default function ResearchSessionPage() {
                   <h4>6. Risk Analysis</h4>
                   <p className="fr-body">
                     {finalReport.risk_analysis?.status === 'completed'
-                      ? `${finalReport.risk_analysis.category || 'Assessed'}${finalReport.risk_analysis.normalized_risk_score != null ? ` (${Number(finalReport.risk_analysis.normalized_risk_score).toFixed(1)}/100)` : ''} · Annualized Vol: ${finalReport.risk_analysis.annualized_volatility_percent ?? 'N/A'}% · Max Drawdown: ${finalReport.risk_analysis.maximum_drawdown_percent ?? 'N/A'}%`
+                      ? `${finalReport.risk_analysis.category || 'Assessed'}${finalReport.risk_analysis.normalized_risk_score != null ? ` (${Number(finalReport.risk_analysis.normalized_risk_score).toFixed(1)}/100)` : ''} · Annualized Vol (Full Window): ${finalReport.risk_analysis.annualized_volatility_percent ?? 'N/A'}% · Max Drawdown: ${finalReport.risk_analysis.maximum_drawdown_percent ?? 'N/A'}%`
                       : finalReport.risk_analysis?.reason || finalReport.risk_analysis?.note || `Status: ${finalReport.risk_analysis?.status || 'not_requested'}`}
                   </p>
                 </div>
@@ -478,7 +481,20 @@ export default function ResearchSessionPage() {
                     <ul className="fr-list">
                       {finalReport.conflicting_findings.conflicts.map((c, i) => (
                         <li key={i}>
-                          <strong>{(c.agents_involved || []).join(' vs ')}:</strong> {c.explanation || c.finding_summary}
+                          <div>
+                            <strong>{(c.agents_involved || []).join(' vs ')}</strong>
+                            {c.severity ? ` (${c.severity} Tension)` : ''}
+                            {': '}
+                            {c.agent_a_finding && c.agent_b_finding
+                              ? `${c.agents_involved?.[0] || 'Agent A'} [${c.agent_a_finding}] vs ${c.agents_involved?.[1] || 'Agent B'} [${c.agent_b_finding}]. `
+                              : ''}
+                            {c.why_they_differ || c.explanation || c.finding_summary || ''}
+                          </div>
+                          {c.risk_and_uncertainty && (
+                            <div className="muted-caption" style={{ marginTop: 2 }}>
+                              Risk implication: {c.risk_and_uncertainty}
+                            </div>
+                          )}
                         </li>
                       ))}
                     </ul>
@@ -487,20 +503,33 @@ export default function ResearchSessionPage() {
 
                 <div className="fr-card">
                   <h4>8. Missing or Unavailable Information</h4>
-                  {finalReport.missing_or_unavailable_information?.missing_agents?.length > 0 ? (
+                  {finalReport.missing_or_unavailable_information?.execution_note && (
+                    <p className="muted-caption" style={{ margin: '0 0 6px 0' }}>
+                      Execution coverage: {finalReport.missing_or_unavailable_information.execution_note}
+                    </p>
+                  )}
+                  {((finalReport.missing_or_unavailable_information?.missing_agents?.length > 0) ||
+                    (finalReport.missing_or_unavailable_information?.data_completeness_gaps?.length > 0)) ? (
                     <ul className="fr-list">
-                      {finalReport.missing_or_unavailable_information.missing_agents.map((m, i) => (
-                        <li key={i}>
+                      {(finalReport.missing_or_unavailable_information?.missing_agents || []).map((m, i) => (
+                        <li key={`ma-${i}`}>
                           <strong>{m.agent} ({m.status}):</strong> {m.reason}
+                        </li>
+                      ))}
+                      {(finalReport.missing_or_unavailable_information?.data_completeness_gaps || []).map((g, i) => (
+                        <li key={`dg-${i}`}>
+                          <strong>{g.source}:</strong> {g.detail}
                         </li>
                       ))}
                     </ul>
                   ) : (
                     <p className="fr-body">
-                      All requested agents produced validated outputs.
-                      {finalReport.missing_or_unavailable_information?.not_requested_agents?.length > 0
-                        ? ` Not requested: ${finalReport.missing_or_unavailable_information.not_requested_agents.join(', ')}.`
-                        : ''}
+                      No agent failures or underlying data/freshness gaps reported for the requested scope.
+                    </p>
+                  )}
+                  {finalReport.missing_or_unavailable_information?.not_requested_agents?.length > 0 && (
+                    <p className="muted-caption" style={{ margin: '6px 0 0 0' }}>
+                      Not requested: {finalReport.missing_or_unavailable_information.not_requested_agents.join(', ')}.
                     </p>
                   )}
                 </div>

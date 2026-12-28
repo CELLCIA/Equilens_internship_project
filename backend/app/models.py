@@ -47,6 +47,7 @@ class ResearchTask(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     report = relationship("ResearchReport", back_populates="task", uselist=False, cascade="all, delete-orphan")
     agent_executions = relationship("ResearchAgentExecution", back_populates="task", cascade="all, delete-orphan")
+    report_downloads = relationship("ResearchReportDownload", back_populates="task", cascade="all, delete-orphan")
 
     @property
     def report_available(self) -> bool:
@@ -86,6 +87,21 @@ class ResearchReport(Base):
     limitations: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     task = relationship("ResearchTask", back_populates="report")
+
+
+class ResearchReportDownload(Base):
+    __tablename__ = "research_report_downloads"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    task_id: Mapped[str] = mapped_column(String(36), ForeignKey("research_tasks.id", ondelete="CASCADE"), index=True, nullable=False)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    export_jti: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    export_format: Mapped[str] = mapped_column(String(16), nullable=False)  # 'pdf' | 'markdown'
+    selected_findings: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="confirmed", nullable=False)
+    generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    task = relationship("ResearchTask", back_populates="report_downloads")
 
 class Watchlist(Base):
     __tablename__ = "watchlists"

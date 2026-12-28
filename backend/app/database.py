@@ -209,3 +209,7 @@ def ensure_multi_agent_research_schema(target_engine=None):
                     "upt": completed_at or created_at or now_utc,
                 },
             )
+
+    if "research_report_downloads" not in tables:
+        from app.models import ResearchReportDownload
+        ResearchReportDownload.__table__.create(bind=eng, checkfirst=True)

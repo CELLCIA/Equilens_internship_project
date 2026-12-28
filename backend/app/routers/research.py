@@ -1,17 +1,40 @@
 import logging
 import threading
+from datetime import datetime, timezone
 from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import SessionLocal, get_db
 from app.dependencies import get_current_user
-from app.models import ResearchAgentExecution, ResearchReport, ResearchTask, User, UserPreference, utcnow
-from app.schemas import AgentConfigUpdate, AgentExecutionOut, AgentType, ResearchCreate, ResearchOut
+from app.models import ResearchAgentExecution, ResearchReport, ResearchReportDownload, ResearchTask, User, UserPreference, utcnow
+from app.schemas import (
+    AgentConfigUpdate,
+    AgentExecutionOut,
+    AgentType,
+    ReportDownloadStatusOut,
+    ReportExportConfirmIn,
+    ReportExportGenerateIn,
+    ResearchCreate,
+    ResearchOut,
+)
 from app.routers.risk import collect_user_agent_outputs
 from app.services.fundamental_analysis import get_fundamental_agent
-from app.services.news_sentiment import news_sentiment_service
+from app.services.news_sentiment import news_sentiment_service, normalize_news_report_sentiment
+from app.services.research_report_generator import (
+    OPTIONAL_FINDING_KEYS,
+    build_export_filename,
+    build_module8_report_payload,
+    create_export_token,
+    normalize_selected_findings,
+    render_markdown_text,
+    render_pdf_bytes,
+    validate_module8_prerequisites,
+    verify_export_token,
+)
 from app.services.risk_analysis import get_risk_service
 from app.services.supervisor_graph import SupervisorGraphService, SupervisorState
 from app.services.technical_analysis import get_technical_service
@@ -129,6 +152,7 @@ def _serialize_research_task(task: ResearchTask) -> ResearchOut:
     retry_map = dict(sup_meta.get("retry_counts") or {})
     if not retry_map and execs:
         retry_map = {e.agent_type: int(getattr(e, "retry_count", 0) or 0) for e in execs}
+    mod8_meta = sup_meta.get("module8_exports") or {}
 
     return ResearchOut(
         id=task.id,
@@ -174,6 +198,10 @@ def _serialize_research_task(task: ResearchTask) -> ResearchOut:
             )
             for e in execs
         ],
+        report_download_count=int(mod8_meta.get("download_count", 0) or 0),
+        last_report_downloaded_at=mod8_meta.get("last_downloaded_at"),
+        last_report_findings=mod8_meta.get("last_selected_findings"),
+        last_report_format=mod8_meta.get("last_export_format"),
     )
 
 
@@ -701,6 +729,7 @@ def create_research(
     return _serialize_research_task(task)
 
 
+
 @router.get("/history", response_model=list[ResearchOut])
 def history(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     tasks = (
@@ -789,6 +818,8 @@ def _resolve_agent_report(task: ResearchTask, by_type: dict[str, ResearchAgentEx
                 404,
                 exec_rec.error_message or f"{agent_type.title()} report is not available ({exec_rec.status}).",
             )
+        if agent_type == "news":
+            return normalize_news_report_sentiment(exec_rec.report_content)
         return exec_rec.report_content
 
     # Legacy fallback strictly for older Fundamental-only rows
@@ -878,6 +909,7 @@ def start_unrequested_agent(
     return _serialize_research_task(task)
 
 
+
 @router.patch("/{task_id}/config/{agent_type}", response_model=ResearchOut)
 def update_agent_config_and_rerun(
     task_id: str,
@@ -940,6 +972,7 @@ def update_agent_config_and_rerun(
     return _serialize_research_task(task)
 
 
+
 @router.post("/{task_id}/run", response_model=ResearchOut)
 def run_pending_research(
     task_id: str,
@@ -986,6 +1019,7 @@ def run_pending_research(
         .first()
     )
     return _serialize_research_task(task)
+
 
 
 @router.post("/{task_id}/retry/{agent_type}", response_model=ResearchOut)
@@ -1039,6 +1073,7 @@ def retry_failed_agent(
         .first()
     )
     return _serialize_research_task(task)
+
 
 
 @router.get("/{task_id}/supervisor")
@@ -1142,3 +1177,236 @@ def trigger_supervisor_workflow(
         .first()
     )
     return _serialize_research_task(task)
+
+
+
+# ---------------------------------------------------------------------------
+# Module 8 — AI-Powered Research Report Generation, Export & Download Tracking
+# ---------------------------------------------------------------------------
+
+def _load_owned_session(db: Session, task_id: str, user_id: str) -> ResearchTask:
+    task = (
+        db.query(ResearchTask)
+        .options(joinedload(ResearchTask.agent_executions), joinedload(ResearchTask.report))
+        .filter(ResearchTask.id == task_id, ResearchTask.user_id == user_id)
+        .first()
+    )
+    if not task:
+        raise HTTPException(404, "Research session not found.")
+    return task
+
+
+def _ensure_module8_prerequisites(task: ResearchTask) -> None:
+    ok, incomplete = validate_module8_prerequisites(task, list(task.agent_executions or []))
+    if not ok:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "INCOMPLETE_ANALYSES",
+                "title": "Complete all analyses first",
+                "message": "Please run and successfully complete all four analyses — Fundamental, Technical, News & Sentiment, and Risk Assessment — before generating your research report.",
+                "incomplete_analyses": incomplete,
+            },
+        )
+
+
+@router.get("/{task_id}/report-export/status", response_model=ReportDownloadStatusOut)
+def get_report_export_status(
+    task_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Return download count, last downloaded timestamp, last checklist/format, and 4-agent readiness."""
+    task = _load_owned_session(db, task_id, user.id)
+    mod8_meta = (task.supervisor_metadata or {}).get("module8_exports") or {}
+    saved_findings = mod8_meta.get("last_selected_findings")
+    report_ready, incomplete = validate_module8_prerequisites(task, list(task.agent_executions or []))
+    return ReportDownloadStatusOut(
+        task_id=task.id,
+        download_count=int(mod8_meta.get("download_count", 0) or 0),
+        last_downloaded_at=mod8_meta.get("last_downloaded_at"),
+        last_selected_findings=list(saved_findings) if saved_findings is not None else list(OPTIONAL_FINDING_KEYS),
+        last_export_format=mod8_meta.get("last_export_format"),
+        report_ready=report_ready,
+        incomplete_analyses=incomplete,
+    )
+
+
+@router.get("/{task_id}/report-export/preview")
+def preview_module8_report(
+    task_id: str,
+    selected_findings: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Build structured Module 8 JSON strictly from stored session results after verifying all 4 analyses."""
+    task = _load_owned_session(db, task_id, user.id)
+    _ensure_module8_prerequisites(task)
+    if selected_findings is None:
+        chosen = list(OPTIONAL_FINDING_KEYS)
+    elif selected_findings.strip() == "":
+        chosen = []
+    else:
+        chosen = [s.strip() for s in selected_findings.split(",") if s.strip()]
+    return build_module8_report_payload(
+        task=task,
+        executions=list(task.agent_executions or []),
+        legacy_report=None,
+        selected_findings=chosen,
+    )
+
+
+@router.post("/{task_id}/report-export/generate")
+@router.post("/{task_id}/report-export/download")
+def generate_research_report_export(
+    task_id: str,
+    payload: ReportExportGenerateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Prepare a verified PDF or Markdown export and short-lived export token only after all 4 analyses succeed."""
+    task = _load_owned_session(db, task_id, user.id)
+    _ensure_module8_prerequisites(task)
+    norm_findings = normalize_selected_findings(list(payload.selected_findings))
+    fmt = payload.export_format
+
+    structured = build_module8_report_payload(
+        task=task,
+        executions=list(task.agent_executions or []),
+        legacy_report=None,
+        selected_findings=norm_findings,
+    )
+    if fmt == "pdf":
+        raw_bytes = render_pdf_bytes(structured)
+        media_type = "application/pdf"
+    else:
+        md_text = render_markdown_text(structured)
+        raw_bytes = md_text.encode("utf-8")
+        media_type = "text/markdown; charset=utf-8"
+
+    if not raw_bytes:
+        raise HTTPException(500, "Generated report file was empty.")
+
+    gen_dt = datetime.now(timezone.utc)
+    file_name = build_export_filename(task.ticker, task.id, fmt)
+    export_token, _ = create_export_token(
+        user_id=user.id,
+        task_id=task.id,
+        export_format=fmt,
+        selected_findings=norm_findings,
+        file_name=file_name,
+        generated_at=gen_dt,
+    )
+
+    return Response(
+        content=raw_bytes,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{file_name}"',
+            "X-Export-Token": export_token,
+            "X-Export-Filename": file_name,
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post("/{task_id}/report-export/confirm", response_model=ReportDownloadStatusOut)
+def confirm_research_report_download(
+    task_id: str,
+    payload: ReportExportConfirmIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Record a confirmed download in research_report_downloads and update session export state atomically."""
+    try:
+        claims = verify_export_token(
+            payload.export_token,
+            expected_user_id=user.id,
+            expected_task_id=task_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+    jti = str(claims.get("jti") or "")
+    fmt = str(claims.get("fmt") or "pdf")
+    findings = normalize_selected_findings(claims.get("findings") or [])
+    file_name = str(claims.get("file_name") or f"EquityLens_{task_id[:8]}.{fmt}")
+    try:
+        gen_dt = datetime.fromisoformat(str(claims.get("gen_at")))
+        if gen_dt.tzinfo is None:
+            gen_dt = gen_dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        gen_dt = utcnow()
+
+    is_pg = bool(db.bind and db.bind.dialect.name == "postgresql")
+    task_q = db.query(ResearchTask).filter(ResearchTask.id == task_id, ResearchTask.user_id == user.id)
+    if is_pg:
+        task_q = task_q.with_for_update()
+    task = task_q.first()
+    if not task:
+        raise HTTPException(404, "Research session not found.")
+    _ensure_module8_prerequisites(task)
+
+    existing_dl = db.query(ResearchReportDownload).filter(ResearchReportDownload.export_jti == jti).first()
+    if existing_dl is not None:
+        mod8_meta = (task.supervisor_metadata or {}).get("module8_exports") or {}
+        return ReportDownloadStatusOut(
+            task_id=task.id,
+            download_count=int(mod8_meta.get("download_count", 0) or 0),
+            last_downloaded_at=mod8_meta.get("last_downloaded_at") or existing_dl.confirmed_at,
+            last_selected_findings=list(mod8_meta.get("last_selected_findings") if mod8_meta.get("last_selected_findings") is not None else findings),
+            last_export_format=mod8_meta.get("last_export_format") or existing_dl.export_format,
+        )
+
+    now_utc = utcnow()
+    dl_rec = ResearchReportDownload(
+        task_id=task.id,
+        user_id=user.id,
+        export_jti=jti,
+        export_format=fmt,
+        selected_findings=findings,
+        file_name=file_name,
+        status="confirmed",
+        generated_at=gen_dt,
+        confirmed_at=now_utc,
+    )
+    db.add(dl_rec)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        task = _load_owned_session(db, task_id, user.id)
+        mod8_meta = (task.supervisor_metadata or {}).get("module8_exports") or {}
+        return ReportDownloadStatusOut(
+            task_id=task.id,
+            download_count=int(mod8_meta.get("download_count", 0) or 0),
+            last_downloaded_at=mod8_meta.get("last_downloaded_at"),
+            last_selected_findings=list(mod8_meta.get("last_selected_findings") if mod8_meta.get("last_selected_findings") is not None else findings),
+            last_export_format=mod8_meta.get("last_export_format") or fmt,
+        )
+
+    exact_count = (
+        db.query(func.count(ResearchReportDownload.id))
+        .filter(ResearchReportDownload.task_id == task.id, ResearchReportDownload.status == "confirmed")
+        .scalar()
+        or 0
+    )
+
+    sup_meta = dict(task.supervisor_metadata or {})
+    sup_meta["module8_exports"] = {
+        "download_count": int(exact_count),
+        "last_downloaded_at": now_utc.isoformat(),
+        "last_selected_findings": findings,
+        "last_export_format": fmt,
+    }
+    task.supervisor_metadata = sup_meta
+    db.commit()
+    db.refresh(task)
+
+    return ReportDownloadStatusOut(
+        task_id=task.id,
+        download_count=int(exact_count),
+        last_downloaded_at=now_utc,
+        last_selected_findings=findings,
+        last_export_format=fmt,
+    )

@@ -1,3 +1,4 @@
+import copy
 import html
 import logging
 import math
@@ -19,7 +20,158 @@ from app.routers.stocks import provider_symbol
 
 logger = logging.getLogger(__name__)
 
-SENTIMENT_CLASSES = ("positive", "negative", "neutral", "mixed")
+SENTIMENT_CLASSES = ("positive", "negative", "neutral")
+OVERALL_SENTIMENT_THRESHOLD = 0.12
+
+
+def normalize_sentiment_value(raw_sentiment: Any) -> str:
+    """Normalize any historical or external sentiment value strictly into ('positive', 'negative', 'neutral')."""
+    s = str(raw_sentiment or "neutral").strip().lower()
+    if s in {"positive", "slightly positive"}:
+        return "positive"
+    if s in {"negative", "slightly negative"}:
+        return "negative"
+    return "neutral"
+
+
+def classify_overall_sentiment(
+    counts: dict[str, int],
+    total: int,
+    empty_label: str = "Neutral",
+) -> tuple[str, float]:
+    """Convert 3-class sentiment counts (Positive=+1, Neutral=0, Negative=-1) to label + score.
+
+    Threshold rule applied uniformly across overall, corporate, market, and official sentiment:
+    - Positive: net_score >= +0.12
+    - Negative: net_score <= -0.12
+    - Neutral:  -0.12 < net_score < +0.12
+    """
+    if total <= 0:
+        return empty_label, 0.0
+    pos = int(counts.get("positive", 0) or 0)
+    neg = int(counts.get("negative", 0) or 0)
+    net_score = round((pos - neg) / total, 4)
+    net_score = max(-1.0, min(1.0, net_score))
+    if net_score >= OVERALL_SENTIMENT_THRESHOLD:
+        return "Positive", net_score
+    if net_score <= -OVERALL_SENTIMENT_THRESHOLD:
+        return "Negative", net_score
+    return "Neutral", net_score
+
+
+def compute_sentiment_bucket(
+    items: list[dict[str, Any]],
+    empty_label: str = "No Coverage",
+) -> dict[str, Any]:
+    """Aggregate 3-category counts, percentages, net score, and overall label for a list of items."""
+    c = {"positive": 0, "negative": 0, "neutral": 0}
+    for item in items:
+        s_k = normalize_sentiment_value(item.get("sentiment"))
+        c[s_k] += 1
+    total = len(items)
+    lbl, sc = classify_overall_sentiment(c, total, empty_label=empty_label)
+    if total == 0:
+        pcts = {"positive": 0.0, "negative": 0.0, "neutral": 0.0}
+    else:
+        pos_pct = round((c["positive"] / total) * 100.0, 1)
+        neg_pct = round((c["negative"] / total) * 100.0, 1)
+        neu_pct = round(max(0.0, 100.0 - pos_pct - neg_pct), 1)
+        pcts = {"positive": pos_pct, "negative": neg_pct, "neutral": neu_pct}
+    return {
+        "count": total,
+        "counts": c,
+        "percentages": pcts,
+        "net_sentiment_score": sc,
+        "overall_sentiment": lbl,
+    }
+
+
+def _normalize_signal_strength(strength: Any) -> Any:
+    if isinstance(strength, str) and "mixed" in strength.lower():
+        return "Balanced / Moderate"
+    return strength
+
+
+def normalize_news_report_sentiment(report: dict[str, Any]) -> dict[str, Any]:
+    """Safely upgrade any older stored News report containing Mixed/Slightly labels to 3 categories."""
+    if not isinstance(report, dict):
+        return report
+    out = copy.deepcopy(report)
+
+    def _clean_items(items: Any) -> list[Any]:
+        if not isinstance(items, list):
+            return []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            if "sentiment" in it:
+                it["sentiment"] = normalize_sentiment_value(it.get("sentiment"))
+            if "base_model_sentiment" in it and it.get("base_model_sentiment") is not None:
+                it["base_model_sentiment"] = normalize_sentiment_value(it.get("base_model_sentiment"))
+            if "signal_strength" in it:
+                it["signal_strength"] = _normalize_signal_strength(it.get("signal_strength"))
+            if isinstance(it.get("corroborating_articles"), list):
+                _clean_items(it["corroborating_articles"])
+        return items
+
+    official_items = _clean_items(out.get("official_announcements"))
+    news_items = _clean_items(out.get("news_articles"))
+    _clean_items(out.get("peer_and_industry_news"))
+    _clean_items(out.get("event_summaries"))
+
+    conflicts_sec = out.get("conflicts_and_uncertainties")
+    if isinstance(conflicts_sec, dict) and isinstance(conflicts_sec.get("conflicts"), list):
+        for cf in conflicts_sec["conflicts"]:
+            if isinstance(cf, dict) and isinstance(cf.get("sources"), list):
+                _clean_items(cf["sources"])
+
+    company_items = official_items + news_items
+    overall_b = compute_sentiment_bucket(company_items, empty_label="No Recent Company-Specific Coverage")
+    commentary_cats = {"Analyst Opinions and Price Targets", "Stock-Price Movement and Market Commentary"}
+    all_corp = [x for x in company_items if x.get("event_category") not in commentary_cats]
+    mat_corp = [x for x in all_corp if x.get("is_material_corporate_event")]
+    corp_items = mat_corp or all_corp
+    mkt_items = [x for x in company_items if x.get("event_category") in commentary_cats]
+
+    fin_news_items = [x for x in news_items if x.get("event_category") not in commentary_cats]
+    corp_dim = compute_sentiment_bucket(corp_items, empty_label="No Coverage")
+    fin_dim = compute_sentiment_bucket(fin_news_items, empty_label="No Coverage")
+    mkt_dim = compute_sentiment_bucket(mkt_items, empty_label="No Coverage")
+    off_dim = compute_sentiment_bucket(official_items, empty_label="No Coverage")
+
+    ov = out.setdefault("sentiment_overview", {})
+    ov["overall_sentiment"] = overall_b["overall_sentiment"]
+    ov["net_sentiment_score"] = overall_b["net_sentiment_score"]
+    ov["counts"] = overall_b["counts"]
+    ov["percentages"] = overall_b["percentages"]
+    ov["corporate_business_sentiment"] = corp_dim
+    ov["financial_news_sentiment"] = fin_dim
+    ov["market_investor_sentiment"] = mkt_dim
+    ov["official_announcement_sentiment"] = off_dim
+    ov.setdefault("official_evidence_breakdown", {
+        "complete_text": sum(1 for x in official_items if "complete" in str(x.get("evidence_completeness") or "").lower()),
+        "summary_or_metadata_only": sum(
+            1 for x in official_items
+            if not x.get("headline_only") and "complete" not in str(x.get("evidence_completeness") or "").lower()
+        ),
+        "headline_only": sum(1 for x in official_items if x.get("headline_only") or x.get("evidence_level") == "headline_only"),
+        "total": len(official_items),
+    })
+    ov.setdefault("secondary_news_evidence_breakdown", {
+        "full_article": sum(1 for x in news_items if x.get("evidence_level") == "full_article"),
+        "snippet": sum(1 for x in news_items if x.get("evidence_level") == "snippet"),
+        "headline_only": sum(1 for x in news_items if x.get("evidence_level") == "headline_only"),
+        "total": len(news_items),
+    })
+
+    exec_sum = str(ov.get("executive_summary") or "")
+    if exec_sum:
+        exec_sum = re.sub(r",\s*\d+(?:\.\d+)?%\s*mixed\b", "", exec_sum, flags=re.I)
+        exec_sum = re.sub(r"^(?:Mixed|Slightly\s+Positive|Slightly\s+Negative)\b", overall_b["overall_sentiment"], exec_sum)
+        exec_sum = re.sub(r"\b(?:Mixed|Slightly\s+Positive)\b(?=\s*\(\d+\s*items)", "Neutral", exec_sum)
+        ov["executive_summary"] = exec_sum
+
+    return out
 
 EVENT_CATEGORIES = (
     "Official Disclosures",
@@ -28,9 +180,27 @@ EVENT_CATEGORIES = (
     "Regulatory Developments",
     "Management and Leadership Changes",
     "Product and Business Developments",
+    "Marketing and Promotional Announcements",
     "Analyst Opinions and Price Targets",
     "Stock-Price Movement and Market Commentary",
     "General Corporate News",
+)
+
+SOURCE_TYPES = (
+    "Company Newsroom / Press Release",
+    "Investor Relations Announcement",
+    "SEC Regulatory Filing",
+    "Stock Exchange Filing",
+    "Secondary Financial News",
+    "Analyst / Investor Commentary",
+)
+
+FINANCIAL_RELEVANCE_CATEGORIES = (
+    "Material Corporate Developments",
+    "Operational Developments",
+    "Product and Service Developments",
+    "Marketing and Promotional Announcements",
+    "General Company News",
 )
 
 LEADERSHIP_KEYWORDS = (
@@ -89,10 +259,13 @@ PROCEDURAL_FILING_KEYWORDS = (
     "allotment of shares",
     "allotment of equity",
     "allotment under",
+    "share allotment",
     "trading window",
     "closure of trading window",
     "newspaper publication",
+    "newspaper advertisement",
     "copy of newspaper",
+    "publication of financial results",
     "postal ballot",
     "e-voting",
     "intimation of board meeting",
@@ -101,12 +274,19 @@ PROCEDURAL_FILING_KEYWORDS = (
     "notice of agm",
     "audio recording",
     "transcript of earnings call",
+    "earnings call",
     "investor meet",
-    "institutional investor meet",
+    "investor conference",
+    "institutional investor",
+    "investor presentation",
+    "analyst meet",
     "con. call",
     "schedule of analyst",
     "loss of share certificate",
     "issue of duplicate share",
+    "reconciliation of share capital",
+    "regulation 47",
+    "certificate under regulation",
 )
 
 AWARD_RECOGNITION_KEYWORDS = (
@@ -134,6 +314,7 @@ PARTNERSHIP_PRODUCT_KEYWORDS = (
     "partners with",
     "partnered with",
     "renews partnership",
+    "expand partnership",
     "official ai and technology partner",
     "strategic collaboration",
     "collaborates with",
@@ -146,6 +327,64 @@ PARTNERSHIP_PRODUCT_KEYWORDS = (
     "selected by ",
     "awarded contract",
     "deal win",
+    "supply deal",
+    "supply agreement",
+    "multi-year agreement",
+    "multiyear agreement",
+    "manufacturing investment",
+    "american-made",
+    "siri",
+    "software update",
+)
+
+CONTRACT_PARTNERSHIP_KEYWORDS = (
+    "partnership",
+    "partners with",
+    "partnered with",
+    "renews partnership",
+    "expand partnership",
+    "strategic collaboration",
+    "collaborates with",
+    "awarded contract",
+    "deal win",
+    "supply deal",
+    "supply agreement",
+    "multi-year agreement",
+    "multiyear agreement",
+    "manufacturing investment",
+)
+
+OPERATIONAL_KEYWORDS = (
+    "final assembly",
+    "manufacturing plant",
+    "production facility",
+    "assembly facility",
+    "manufacturing facility",
+    "data center",
+    "data centre",
+    "gigafactory",
+    "production line",
+    "campus expansion",
+    "delivery center",
+    "operational hub",
+    "houston",
+)
+
+PROMOTIONAL_MARKETING_KEYWORDS = (
+    "mls cup",
+    "world series",
+    "season pass",
+    "apple tv+",
+    "streaming premiere",
+    "watch on ",
+    "promotional offer",
+    "holiday campaign",
+    "gift guide",
+    "concert film",
+    "marketing campaign",
+    "sponsorship campaign",
+    "pride collection",
+    "black unity",
 )
 
 OUTLOOK_OPINION_KEYWORDS = (
@@ -163,7 +402,13 @@ OUTLOOK_OPINION_KEYWORDS = (
     "stock still looks",
     "overvalued",
     "undervalued",
+    "fully valued",
+    "lift sentiment",
+    "favorite big tech",
+    "favorite tech stock",
+    "top pick",
     "downgraded to ",
+    "downgrades ",
     "upgraded to ",
     "hold on ",
     "reiterates ",
@@ -379,7 +624,159 @@ EVENT_SYNONYM_MAP = {
     "supplier": "provider",
     "cinema": "theater",
     "replaces": "replace",
+    "partnership": "deal",
+    "partner": "deal",
+    "partners": "deal",
+    "agreement": "deal",
+    "collaboration": "deal",
+    "manufacturing": "manufacturing",
+    "assembly": "manufacturing",
+    "factory": "manufacturing",
+    "plant": "manufacturing",
+    "american": "us",
+    "america": "us",
+    "notes": "debt",
 }
+
+
+def classify_exchange_submission_kind(
+    filing_type: str | None = None,
+    headline: str = "",
+    description: str = "",
+) -> str:
+    """Distinguish statutory/regulatory filings, routine exchange notices, and press releases submitted via an exchange."""
+    ft = str(filing_type or "").lower()
+    comb = f" {ft} {headline} {description} ".lower()
+    is_statutory = any(
+        kw in comb
+        for kw in (
+            "regulation 30",
+            "reg. 30",
+            "financial results",
+            "audited",
+            "unaudited",
+            "outcome of board",
+            "buyback",
+            "repurchase",
+            "acquisition",
+            "scheme of arrangement",
+            "insider trading",
+            "sebi",
+            "10-k",
+            "10-q",
+            "8-k",
+            "20-f",
+            "6-k",
+        )
+    )
+    if "press release" in ft or re.search(r"(?:^|[:\-])\s*press\s+release\b", headline.lower()):
+        if not is_statutory:
+            return "Company Press Release (Exchange-Submitted)"
+    if any(kw in comb for kw in PROCEDURAL_FILING_KEYWORDS) or ft.strip() in {"updates", "update", "announcement", "general updates"}:
+        if not is_statutory:
+            return "Routine Exchange Announcement"
+    if is_statutory or ft.strip() in {"dividend", "corporate action"}:
+        return "Statutory / Regulatory Filing"
+    return "Routine Exchange Announcement"
+
+
+def _url_matches_official_domain(url_or_host: str | None, root_domain: str | None) -> bool:
+    if not url_or_host or not root_domain:
+        return False
+    raw = str(url_or_host).strip().lower()
+    if "://" in raw:
+        host = urllib.parse.urlparse(raw).netloc.lower()
+    else:
+        host = raw.split("/")[0].lower()
+    if host.startswith("www."):
+        host = host[4:]
+    rd = root_domain.lower().lstrip(".")
+    if rd.startswith("www."):
+        rd = rd[4:]
+    return bool(host and rd and (host == rd or host.endswith(f".{rd}")))
+
+
+def determine_source_type(
+    item: dict[str, Any],
+    event_category: str | None = None,
+    official_domain: str | None = None,
+) -> str:
+    """Determine verified origin source type strictly from publisher/URL metadata (never event keywords)."""
+    explicit = str(item.get("source_type") or "").strip()
+    if explicit in SOURCE_TYPES:
+        if explicit in {"Secondary Financial News", "Analyst / Investor Commentary"} and event_category in {
+            "Analyst Opinions and Price Targets",
+            "Stock-Price Movement and Market Commentary",
+        }:
+            return "Analyst / Investor Commentary"
+        return explicit
+
+    disc_origin = str(item.get("disclosure_origin") or "").strip().lower()
+    origin_feed = str(item.get("origin_feed") or "").strip()
+    src_name = str(item.get("source_name") or "").lower()
+    src_url = str(item.get("source_url") or "").lower()
+    pub_url = str(item.get("publisher_url") or "").lower()
+    item_type = str(item.get("item_type") or "news").strip().lower()
+    cat = event_category or str(item.get("event_category") or "")
+
+    if disc_origin == "investor_relations" or "investor." in src_url or "investors." in src_url or "investor." in pub_url or "investors." in pub_url or "/investor-relations" in src_url or "investor relations" in src_name:
+        return "Investor Relations Announcement"
+    if (
+        disc_origin == "exchange_filing"
+        or origin_feed in {"BSE Corporate Announcements", "NSE Corporate Announcements"}
+        or "bseindia.com" in src_url
+        or "nseindia.com" in src_url
+        or "bse india" in src_name
+        or "nse india" in src_name
+        or "nse exchange" in src_name
+        or "bse exchange" in src_name
+    ):
+        return "Stock Exchange Filing"
+    if (
+        disc_origin == "regulatory_filing"
+        or origin_feed == "SEC EDGAR Filings"
+        or "sec edgar" in src_name
+        or "sec.gov" in src_url
+    ):
+        return "SEC Regulatory Filing"
+    # Verify actual domain match before treating a Google/RSS item as Company Newsroom / IR
+    if official_domain and (
+        _url_matches_official_domain(pub_url, official_domain)
+        or _url_matches_official_domain(src_url, official_domain)
+        or _url_matches_official_domain(src_name, official_domain)
+    ):
+        check_host = pub_url or src_url or src_name
+        if "investor." in check_host or "investors." in check_host:
+            return "Investor Relations Announcement"
+        return "Company Newsroom / Press Release"
+    if (
+        item_type == "official_announcement"
+        or disc_origin == "company_press_release"
+        or origin_feed == "Company Newsroom / Official IR"
+        or "official newsroom" in src_name
+    ):
+        return "Company Newsroom / Press Release"
+    if cat in {"Analyst Opinions and Price Targets", "Stock-Price Movement and Market Commentary"}:
+        return "Analyst / Investor Commentary"
+    return "Secondary Financial News"
+
+
+def determine_source_verification(
+    source_type: str,
+    exchange_disclosure_kind: str | None = None,
+) -> str:
+    """Separate publisher authority verification from evidence completeness and exchange submission nature."""
+    if source_type == "SEC Regulatory Filing":
+        return "Verified SEC Regulatory Filing"
+    if source_type == "Stock Exchange Filing":
+        if exchange_disclosure_kind == "Company Press Release (Exchange-Submitted)":
+            return "Verified Exchange-Submitted Press Release"
+        if exchange_disclosure_kind == "Routine Exchange Announcement":
+            return "Verified Stock Exchange Notice"
+        return "Verified Exchange Statutory Filing"
+    if source_type in {"Company Newsroom / Press Release", "Investor Relations Announcement"}:
+        return "Verified Official Primary Source"
+    return "Secondary News Publisher"
 
 
 @dataclass
@@ -631,37 +1028,80 @@ class NewsSentimentService:
         head_str = (headline or cleaned).strip()
         head_low = head_str.lower()
 
-        pos_drivers = (
-            "beats estimates", "beat expectations", "record profit", "record revenue",
-            "revenue grew", "margin expansion", "surged", "rallies", "awarded contract",
-            "lands ", "deal win", "strong operating profit",
+        # Non-overlapping directional drivers: count each semantic driver at most once (headline weight=2, body weight=1)
+        pos_patterns = (
+            r"\bbeats?\s+(?:q[1-4]\s+)?(?:revenue|earnings|eps|profit|sales)?\s*(?:estimates|expectations)\b",
+            r"\brecord\s+profit\b",
+            r"\brecord\s+revenue\b",
+            r"\brevenue\s+grew\b",
+            r"\bmargin\s+expansion\b",
+            r"\bsurged\b",
+            r"\brallies\b",
+            r"\bawarded\s+contract\b",
+            r"\blands\s+",
+            r"\bdeal\s+win\b",
+            r"\bstrong\s+operating\s+profit\b",
+            r"\braised?\s+guidance\b",
+            r"\bdividend\s+(?:hike|increase)\b",
+            r"\bupgrades?\s+to\s+buy\b",
+            r"\bregulatory\s+approval\b",
         )
-        neg_drivers = (
-            "threatens margins", "threaten margins", "margin crunch", "memory crunch", "service outage",
-            "countersuit", "trade secret", "lawsuit", "antitrust probe", "payment chaos",
-            "regulatory probe", "penalty", "downgraded to", "missed estimates", "profit fell",
-            "profit decreased", "declined by",
+        neg_patterns = (
+            r"\b(?:threatens?|squeezes?|pressures?|hurts?)\s+margins\b",
+            r"\bmargin\s+crunch\b",
+            r"\bmemory\s+crunch\b",
+            r"\bservice\s+outage\b",
+            r"\bcountersuit\b",
+            r"\btrade\s+secret\b",
+            r"\blawsuit\b",
+            r"\bantitrust\s+probe\b",
+            r"\bpayment\s+chaos\b",
+            r"\bregulatory\s+probe\b",
+            r"\bpenalty\b",
+            r"\bdowngrades?\b(?:\s+[\w.&'\-]+){0,4}\s+to\s+(?:reduce|sell|underperform|underweight|negative)\b",
+            r"\bdowngraded\s+to\b",
+            r"\bcuts?\s+(?:rating|stock)\s+to\s+(?:reduce|sell|underperform|underweight)\b",
+            r"\bcuts?\s+(?:[\w.&'\-]+\s+){1,4}(?:target\s+price|rating)\b",
+            r"\bmissed\s+(?:estimates|expectations)\b",
+            r"\bprofit\s+(?:fell|decreased)\b",
+            r"\brevenue\s+fell\b",
+            r"\bdeclined\s+by\b",
+            r"\bcuts?\s+guidance\b",
+            r"\blayoffs\b",
+            r"\bproduct\s+recall\b",
         )
-        has_pos_sig = any(k in low for k in pos_drivers) or bool(
-            re.search(r"\bbeats?\s+(?:q[1-4]\s+)?(?:revenue|earnings|eps|profit|sales)?\s*(?:estimates|expectations)\b", low)
-        )
-        has_neg_sig = any(k in low for k in neg_drivers) or bool(
-            re.search(r"\b(?:threatens?|squeezes?|pressures?|hurts?)\s+margins\b", low)
-        )
+        pos_sig_weight = sum(2 if re.search(pat, head_low) else (1 if re.search(pat, low) else 0) for pat in pos_patterns)
+        neg_sig_weight = sum(2 if re.search(pat, head_low) else (1 if re.search(pat, low) else 0) for pat in neg_patterns)
+        has_pos_sig = pos_sig_weight > 0
+        has_neg_sig = neg_sig_weight > 0
 
         is_question_head = head_str.endswith("?") or bool(
-            re.match(r"^(?:does|can|is|should|why|time to)\b", head_low)
+            re.match(r"^(?:does|can|is|should|could|would|time to)\b", head_low)
         )
 
         calibrated = raw_pred
         evidence_note = f"Financial PhraseBank baseline ({raw_pred}, model share {raw_margin or 0:.2f})."
 
         if has_pos_sig and has_neg_sig:
-            calibrated = "mixed"
-            evidence_note = "Contains both positive performance drivers and material offsetting risks/headwinds."
+            prob_diff = probs_map.get("positive", 0.0) - probs_map.get("negative", 0.0)
+            if pos_sig_weight >= neg_sig_weight * 2 or (pos_sig_weight - neg_sig_weight) >= 2:
+                calibrated = "positive"
+                evidence_note = "Contains offsetting factors, with positive performance drivers clearly dominating the overall context."
+            elif neg_sig_weight >= pos_sig_weight * 2 or (neg_sig_weight - pos_sig_weight) >= 2:
+                calibrated = "negative"
+                evidence_note = "Contains positive elements, with negative risk/earnings headwinds clearly dominating the overall context."
+            elif abs(prob_diff) >= 0.35 and abs(pos_sig_weight - neg_sig_weight) >= 1:
+                calibrated = "positive" if prob_diff > 0 else "negative"
+                evidence_note = f"Directional model balance favors {calibrated} implication across the full context."
+            else:
+                calibrated = "neutral"
+                evidence_note = "Balanced positive and negative implications in available text; neither direction clearly dominates (Neutral)."
         elif has_neg_sig and not has_pos_sig:
             calibrated = "negative"
-            evidence_note = "Identifies explicit legal, regulatory, operational outage, or profit-decline risk."
+            if re.search(r"\bdowngrades?\b|\bdowngraded\s+to\b|\bcuts?\s+(?:rating|stock)\b", low):
+                evidence_note = "Confirmed analyst downgrade or negative rating action in available text."
+            else:
+                evidence_note = "Identifies explicit legal, regulatory, operational outage, or profit-decline risk."
         elif "overvalued" in low and not head_str.endswith("?"):
             calibrated = "negative"
             evidence_note = "Valuation caution warning indicating perceived overvaluation risk."
@@ -683,8 +1123,8 @@ class NewsSentimentService:
         elif calibrated_conf is not None:
             if calibrated_conf >= 0.72 and calibrated == raw_pred:
                 strength = "Strong"
-            elif calibrated == "mixed" or calibrated_conf <= 0.48:
-                strength = "Mixed / Moderate"
+            elif (has_pos_sig and has_neg_sig) or calibrated_conf <= 0.48:
+                strength = "Balanced / Moderate"
 
         return {
             "sentiment": calibrated,
@@ -753,7 +1193,17 @@ class NewsSentimentService:
     ) -> dict[str, Any]:
         """Classify retrieved item into company_specific, parent_group, peer_competitor, industry_market, or irrelevant."""
         if item.get("item_type") == "official_announcement":
-            return {"relevance": "company_specific", "reason": "Official company exchange or regulatory disclosure."}
+            src_type = determine_source_type(item)
+            reason_map = {
+                "Company Newsroom / Press Release": "Official company newsroom press release published directly by the company.",
+                "Investor Relations Announcement": "Official investor relations announcement published directly by the company.",
+                "SEC Regulatory Filing": "Official SEC regulatory filing submitted by the company.",
+                "Stock Exchange Filing": "Official stock exchange disclosure submitted by the company.",
+            }
+            return {
+                "relevance": "company_specific",
+                "reason": reason_map.get(src_type, "Official company primary-source release."),
+            }
 
         aliases = aliases or self._build_company_aliases(identity)
         headline = str(item.get("headline") or "")
@@ -787,6 +1237,36 @@ class NewsSentimentService:
                 return {
                     "relevance": "irrelevant",
                     "reason": f"Acronym collision: '{prefix.strip()} ({tk_up})' refers to a different organization.",
+                }
+
+        # 1b. Subject-content mismatch / Third-party fund & investor-letter filter
+        # (Catches headlines naming target company whose actual body is an asset manager's fund letter)
+        fund_letter_markers = (
+            "investor letter",
+            "quarterly letter",
+            "annual letter",
+            "shareholder letter from",
+            "fund letter",
+            "top contributors",
+            "top detractors",
+            "our portfolio",
+            "fund outperformed",
+            "fund underperformed",
+            "in our strategy",
+            "client letter",
+        )
+        third_party_fund_rx = r"\b[A-Z][A-Za-z&.\-]+\s+(?:Capital|Partners|Advisors|Asset\s+Management|Investment\s+Management|Fund)\b"
+        is_official_doc = item.get("item_type") == "official_announcement"
+        if not is_official_doc and desc and (
+            any(m in d_low for m in fund_letter_markers)
+            or (re.search(third_party_fund_rx, desc) and ("letter" in d_low or "portfolio" in d_low or "detracted" in d_low or "contributed" in d_low))
+        ):
+            # Keep only if explicit regulatory/quarterly financial filing rather than fund commentary mentioning a holding
+            direct_corp_markers = ("quarterly financial results", "reported q1", "reported q2", "reported q3", "reported q4", "form 8-k", "form 10-q", "form 10-k")
+            if not any(cm in d_low for cm in direct_corp_markers):
+                return {
+                    "relevance": "irrelevant",
+                    "reason": f"Third-party investment fund letter / portfolio commentary mentioning {identity['company_name']} incidentally rather than direct corporate coverage.",
                 }
 
         # 2. Static quote / option-chain directory stub pages (not news/corporate disclosures)
@@ -1054,6 +1534,8 @@ class NewsSentimentService:
         company_name = clean_ticker
         exchange = market.upper() if market else ("NSE" if prov_sym.endswith(".NS") else "US")
         sector = None
+        website = None
+        ir_website = None
 
         try:
             tk = yf.Ticker(prov_sym)
@@ -1061,6 +1543,8 @@ class NewsSentimentService:
             company_name = info.get("longName") or info.get("shortName") or clean_ticker
             exchange = info.get("exchange") or exchange
             sector = info.get("sector")
+            website = info.get("website")
+            ir_website = info.get("irWebsite")
         except Exception as exc:
             logger.debug("Company metadata lookup failed for %s: %s", prov_sym, exc)
 
@@ -1071,6 +1555,8 @@ class NewsSentimentService:
             "market": market.upper() if market else "US",
             "exchange": str(exchange),
             "sector": sector,
+            "website": _normalize_url(website) or None,
+            "ir_website": _normalize_url(ir_website) or None,
             "is_indian": is_indian,
         }
 
@@ -1198,15 +1684,22 @@ class NewsSentimentService:
                     headline = raw_title[: -len(f" - {raw_src_txt}")].strip()
                 desc = _strip_html(node.findtext("description"))
                 if desc.lower().startswith(headline.lower()):
-                    trimmed = desc[len(headline):].strip(" -|")
+                    trimmed = desc[len(headline):].strip(" -|\u00a0")
+                    # Strip publisher-only suffix appended by Google News RSS description HTML
+                    if raw_src_txt and trimmed.lower() in {raw_src_txt.lower(), source_name.lower()}:
+                        trimmed = ""
+                    elif source_name and trimmed.lower().endswith(source_name.lower()) and len(trimmed) - len(source_name) < 12:
+                        trimmed = ""
                     desc = trimmed if len(trimmed) > 15 else ""
                 link = _normalize_url(node.findtext("link"))
+                pub_url = _normalize_url(source_el.attrib.get("url")) if source_el is not None else ""
                 dt = _parse_datetime(node.findtext("pubDate"))
                 items.append({
                     "headline": headline,
                     "description": desc,
                     "source_name": source_name,
                     "source_url": link,
+                    "publisher_url": pub_url,
                     "published_dt": dt,
                     "published_at": _iso_utc(dt),
                     "published_display": _display_date(dt) or "Publication Date Unavailable",
@@ -1426,6 +1919,7 @@ class NewsSentimentService:
                     "event_report_date": event_rep_date,
                     "retrieved_at": retrieved_at,
                     "item_type": "official_announcement",
+                    "disclosure_origin": "regulatory_filing",
                     "filing_type": ftype or None,
                     "extracted_terms": extra_terms,
                     "has_extracted_body": has_full_filing,
@@ -1487,7 +1981,14 @@ class NewsSentimentService:
                                 "published_display": _display_date(dt) or "Publication Date Unavailable",
                                 "retrieved_at": retrieved_at,
                                 "item_type": "official_announcement",
+                                "disclosure_origin": "exchange_filing",
+                                "exchange_disclosure_kind": classify_exchange_submission_kind(
+                                    row.get("CATEGORYNAME") or "BSE Filing",
+                                    subj,
+                                    more,
+                                ),
                                 "filing_type": row.get("CATEGORYNAME") or "BSE Filing",
+                                "has_extracted_body": False,
                                 "origin_feed": "BSE Corporate Announcements",
                             })
         except Exception as exc:
@@ -1532,7 +2033,14 @@ class NewsSentimentService:
                                 "published_display": _display_date(dt) or "Publication Date Unavailable",
                                 "retrieved_at": retrieved_at,
                                 "item_type": "official_announcement",
+                                "disclosure_origin": "exchange_filing",
+                                "exchange_disclosure_kind": classify_exchange_submission_kind(
+                                    desc[:48] if desc else "NSE Filing",
+                                    specific_head,
+                                    att_txt or desc,
+                                ),
                                 "filing_type": desc[:48] if desc else "NSE Filing",
+                                "has_extracted_body": False,
                                 "origin_feed": "NSE Corporate Announcements",
                             })
         except Exception as exc:
@@ -1543,6 +2051,214 @@ class NewsSentimentService:
         if any_query_ok:
             return [], {"status": "success_zero_results", "raw_retrieved_count": 0, "message": "Queried BSE/NSE cleanly; 0 announcements in lookback window."}
         return [], {"status": "unavailable", "raw_retrieved_count": 0, "message": "Exchange announcement endpoint temporarily inaccessible from this host."}
+
+    def _fetch_company_newsroom_announcements(
+        self,
+        identity: dict[str, Any],
+        days_back: int,
+        retrieved_at: str,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Scalable autodiscovery of official company Newsroom / Investor Relations press releases."""
+        site_url = identity.get("website") or identity.get("ir_website")
+        if not site_url:
+            return [], {
+                "status": "unavailable",
+                "raw_retrieved_count": 0,
+                "message": "Official company website unavailable in provider profile; newsroom/IR feed not queried.",
+            }
+
+        try:
+            parsed_site = urllib.parse.urlparse(site_url)
+            base_host = parsed_site.netloc.lower()
+            root_domain = base_host[4:] if base_host.startswith("www.") else base_host
+            base_origin = f"{parsed_site.scheme or 'https'}://{parsed_site.netloc}"
+        except Exception:
+            return [], {
+                "status": "unavailable",
+                "raw_retrieved_count": 0,
+                "message": "Could not parse official company domain for newsroom discovery.",
+            }
+
+        if not root_domain:
+            return [], {
+                "status": "unavailable",
+                "raw_retrieved_count": 0,
+                "message": "Empty company domain; newsroom/IR feed unavailable.",
+            }
+
+        short_comp = re.sub(
+            r"\b(Inc\.?|Corp\.?|Corporation|Ltd\.?|Limited|PLC|Co\.?|Company)\b",
+            "",
+            identity["company_name"],
+            flags=re.I,
+        ).strip(" ,.") or identity["ticker"]
+
+        candidate_feeds: list[tuple[str, str]] = []
+        for path in ("/newsroom/rss-feed.rss", "/newsroom/rss", "/newsroom/feed", "/press-releases/rss", "/news/rss", "/rss.xml"):
+            candidate_feeds.append((f"{base_origin}{path}", "company_press_release"))
+        if identity.get("ir_website"):
+            try:
+                ir_p = urllib.parse.urlparse(identity["ir_website"])
+                ir_orig = f"{ir_p.scheme or 'https'}://{ir_p.netloc}"
+                for p in ("/rss", "/rss/news-releases.xml", "/news-releases/rss", "/rss.xml"):
+                    u_cand = f"{ir_orig}{p}"
+                    if all(existing_u != u_cand for existing_u, _ in candidate_feeds):
+                        candidate_feeds.append((u_cand, "investor_relations"))
+            except Exception:
+                pass
+
+        items: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        any_queried = False
+
+        # 1. Probe autodiscovered official Newsroom / IR RSS & Atom feeds
+        for feed_url, origin_kind in candidate_feeds[:12]:
+            try:
+                resp = requests.get(feed_url, headers=self._http_headers, timeout=5)
+                if resp.status_code != 200 or not resp.content:
+                    continue
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if "xml" not in ct and "rss" not in ct and b"<rss" not in resp.content[:300].lower() and b"<feed" not in resp.content[:300].lower():
+                    continue
+                any_queried = True
+                root = ET.fromstring(resp.content)
+                nodes = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
+                for node in nodes[:12]:
+                    title = _strip_html(
+                        node.findtext("title") or node.findtext("{http://www.w3.org/2005/Atom}title")
+                    )
+                    desc = _strip_html(
+                        node.findtext("description")
+                        or node.findtext("summary")
+                        or node.findtext("{http://www.w3.org/2005/Atom}summary")
+                        or node.findtext("{http://www.w3.org/2005/Atom}content")
+                    )
+                    link_raw = node.findtext("link")
+                    if not link_raw:
+                        link_el = node.find("{http://www.w3.org/2005/Atom}link")
+                        if link_el is not None:
+                            link_raw = link_el.attrib.get("href")
+                    link = _normalize_url(link_raw)
+                    dt = _parse_datetime(
+                        node.findtext("pubDate")
+                        or node.findtext("{http://www.w3.org/2005/Atom}updated")
+                        or node.findtext("{http://www.w3.org/2005/Atom}published")
+                    )
+                    if not title or not link or link in seen_urls:
+                        continue
+                    # Fetch complete primary-source press text for recent releases when RSS gives only a brief summary
+                    has_full_body = len(desc) >= 240
+                    if not has_full_body and len(items) < 4:
+                        try:
+                            art_resp = requests.get(link, headers=self._http_headers, timeout=4)
+                            if art_resp.status_code == 200 and art_resp.text and "<html" in art_resp.text[:500].lower():
+                                paras = re.findall(r"<p[^>]*>(.*?)</p>", art_resp.text, flags=re.I | re.S)
+                                body_text = _strip_html(" ".join(paras[:10]))
+                                if len(body_text) > max(len(desc), 160):
+                                    desc = body_text[:1800]
+                                    has_full_body = len(desc) >= 240
+                        except Exception:
+                            pass
+                    seen_urls.add(link)
+                    is_ir = origin_kind == "investor_relations"
+                    items.append({
+                        "headline": title,
+                        "description": desc,
+                        "source_name": f"{short_comp} Investor Relations" if is_ir else f"{short_comp} Official Newsroom",
+                        "source_url": link,
+                        "published_dt": dt,
+                        "published_at": _iso_utc(dt),
+                        "published_display": _display_date(dt) or "Publication Date Unavailable",
+                        "retrieved_at": retrieved_at,
+                        "item_type": "official_announcement",
+                        "disclosure_origin": "investor_relations" if is_ir else "company_press_release",
+                        "filing_type": "Investor Relations Release" if is_ir else "Official Press Release",
+                        "has_extracted_body": has_full_body,
+                        "origin_feed": "Company Newsroom / Official IR",
+                    })
+                if items:
+                    break
+            except Exception:
+                continue
+
+        # 2. If direct RSS was blocked/missing, check domain-scoped newsroom results (`site:<official_domain>`)
+        if not items:
+            try:
+                window_days = max(7, min(days_back, 90))
+                q_str = f"site:{root_domain} (newsroom OR press OR announces OR partnership OR release OR investors) when:{window_days}d"
+                gl = "IN" if identity.get("is_indian") else "US"
+                ceid = f"{gl}:en"
+                g_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(q_str)}&hl=en-{gl}&gl={gl}&ceid={ceid}"
+                g_resp = requests.get(g_url, headers=self._http_headers, timeout=6)
+                if g_resp.status_code == 200 and g_resp.content:
+                    any_queried = True
+                    g_root = ET.fromstring(g_resp.content)
+                    for node in g_root.findall(".//item")[:10]:
+                        raw_title = _strip_html(node.findtext("title"))
+                        source_el = node.find("source")
+                        src_text = _strip_html(source_el.text if source_el is not None else "")
+                        pub_url = _normalize_url(source_el.attrib.get("url")) if source_el is not None else ""
+                        link = _normalize_url(node.findtext("link"))
+                        dt = _parse_datetime(node.findtext("pubDate"))
+                        if not raw_title or (not link and not pub_url):
+                            continue
+                        # Verify publisher domain or direct link host actually belongs to root_domain (never infer official status from headline alone!)
+                        domain_verified = (
+                            _url_matches_official_domain(link, root_domain)
+                            or _url_matches_official_domain(pub_url, root_domain)
+                            or _url_matches_official_domain(src_text, root_domain)
+                        )
+                        dedup_key = pub_url or link
+                        if not domain_verified or link in seen_urls:
+                            continue
+                        seen_urls.add(link)
+                        title = raw_title
+                        if src_text and raw_title.endswith(f" - {src_text}"):
+                            title = raw_title[: -len(f" - {src_text}")].strip()
+                        desc = _strip_html(node.findtext("description"))
+                        if desc.lower().startswith(title.lower()):
+                            trimmed = desc[len(title):].strip(" -|\u00a0")
+                            if src_text and trimmed.lower() == src_text.lower():
+                                trimmed = ""
+                            desc = trimmed if len(trimmed) > 20 else ""
+                        check_url = pub_url or link
+                        is_ir = "investor." in check_url.lower() or "investors." in check_url.lower() or "/ir/" in check_url.lower()
+                        items.append({
+                            "headline": title,
+                            "description": desc,
+                            "source_name": f"{short_comp} Investor Relations" if is_ir else f"{short_comp} Official Newsroom",
+                            "source_url": link or dedup_key,
+                            "publisher_url": pub_url or None,
+                            "published_dt": dt,
+                            "published_at": _iso_utc(dt),
+                            "published_display": _display_date(dt) or "Publication Date Unavailable",
+                            "retrieved_at": retrieved_at,
+                            "item_type": "official_announcement",
+                            "disclosure_origin": "investor_relations" if is_ir else "company_press_release",
+                            "filing_type": "Investor Relations Release" if is_ir else "Official Press Release",
+                            "has_extracted_body": len(desc) >= 240,
+                            "origin_feed": "Company Newsroom / Official IR",
+                        })
+            except Exception as exc:
+                logger.debug("Scoped newsroom RSS fallback failed for %s: %s", root_domain, exc)
+
+        if items:
+            return items, {
+                "status": "success_with_results",
+                "raw_retrieved_count": len(items),
+                "message": f"Retrieved {len(items)} official newsroom/IR release(s) from {root_domain}",
+            }
+        if any_queried:
+            return [], {
+                "status": "success_zero_results",
+                "raw_retrieved_count": 0,
+                "message": f"Queried {root_domain} newsroom/IR channels; 0 releases in lookback window.",
+            }
+        return [], {
+            "status": "unavailable",
+            "raw_retrieved_count": 0,
+            "message": f"Official newsroom/IR RSS on {root_domain} was not exposed or inaccessible.",
+        }
 
     def fetch_company_news_and_announcements(
         self,
@@ -1588,6 +2304,17 @@ class NewsSentimentService:
             "message": off_diag["message"],
         })
 
+        nr_items, nr_diag = self._fetch_company_newsroom_announcements(identity, days_back, retrieved_at)
+        raw_items.extend(nr_items)
+        source_diagnostics.append({
+            "source": "Company Newsroom / Official IR",
+            "category": "official_announcement",
+            "status": nr_diag["status"],
+            "raw_retrieved_count": nr_diag["raw_retrieved_count"],
+            "retained_count": 0,
+            "message": nr_diag["message"],
+        })
+
         return {
             "retrieved_at": retrieved_at,
             "raw_items": raw_items,
@@ -1600,6 +2327,7 @@ class NewsSentimentService:
         max_age_days: int = 30,
         reference_now: datetime | None = None,
         aliases: dict[str, Any] | None = None,
+        official_domain: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, int]]:
         """Filter strictly by publication date window and perform two-stage event-level deduplication."""
         now_utc = reference_now or datetime.now(timezone.utc)
@@ -1714,13 +2442,19 @@ class NewsSentimentService:
                 stats["duplicates_removed"] += 1
                 _bump_origin(origin, "duplicates_removed")
                 existing = deduped[dup_idx]
-                # Count as verified corroboration ONLY if distinct publisher AND accessible URL exist (no unverified inflation!)
+                is_syndicated_same_headline = bool(norm_title and norm_title == _normalize_title_key(existing["headline"]))
+                new_desc_raw = _strip_html(item.get("description"))
+                is_same_body = bool(new_desc_raw and existing.get("description") and new_desc_raw[:120].lower() == existing["description"][:120].lower())
+                is_syndicated_wire = is_syndicated_same_headline or is_same_body
                 is_verified_independent = bool(
                     norm_url
                     and src_name
                     and src_name.lower() != existing["source_name"].lower()
                     and src_name not in {"Unknown Source"}
+                    and not is_syndicated_wire
                 )
+                if is_syndicated_wire and norm_url and src_name and not any(sc.get("source_name") == src_name for sc in existing.get("syndicated_copies", [])):
+                    existing.setdefault("syndicated_copies", []).append({"source_name": src_name, "source_url": norm_url})
                 if is_verified_independent:
                     if src_name not in existing["corroborating_sources"]:
                         existing["corroborating_sources"].append(src_name)
@@ -1728,17 +2462,27 @@ class NewsSentimentService:
                         existing["corroborating_articles"].append({
                             "source_name": src_name,
                             "headline": headline,
-                            "description": _strip_html(item.get("description")),
+                            "description": new_desc_raw,
                             "source_url": norm_url,
                             "published_at": _iso_utc(dt),
                             "published_display": _display_date(dt) or "Publication Date Unavailable",
                             "sentiment": item.get("sentiment") or "neutral",
                             "item_type": item_type,
                         })
-                new_desc = _strip_html(item.get("description"))
+                new_desc = new_desc_raw
                 if len(new_desc) > len(existing["description"]):
                     existing["description"] = new_desc
-                    existing["headline_only"] = len(new_desc) < 20
+                    if existing["item_type"] != "official_announcement":
+                        existing["headline_only"] = len(new_desc) < 20
+                        if existing["headline_only"]:
+                            existing["evidence_level"] = "headline_only"
+                            existing["evidence_label"] = "Headline Only"
+                        elif len(new_desc) >= 850 and len(re.split(r"[.!?]\s+", new_desc)) >= 3:
+                            existing["evidence_level"] = "full_article"
+                            existing["evidence_label"] = "Full Article Text"
+                        else:
+                            existing["evidence_level"] = "snippet"
+                            existing["evidence_label"] = "Partial Article Text / Search Snippet"
                 if not existing["source_url"] and norm_url:
                     existing["source_url"] = norm_url
                     existing["url_missing"] = False
@@ -1746,25 +2490,90 @@ class NewsSentimentService:
 
             desc = _strip_html(item.get("description"))
             headline_only = not desc or desc.lower() == headline.lower() or len(desc) < 20
-            if item_type == "official_announcement":
-                ev_level = "official_filing"
-                ev_label = "Official Filing / Disclosure"
+            src_type = determine_source_type(item, official_domain=official_domain)
+            effective_item_type = (
+                "official_announcement"
+                if src_type in {"Company Newsroom / Press Release", "Investor Relations Announcement", "SEC Regulatory Filing", "Stock Exchange Filing"}
+                else item_type
+            )
+            exch_kind = item.get("exchange_disclosure_kind")
+            if src_type == "Stock Exchange Filing" and not exch_kind:
+                exch_kind = classify_exchange_submission_kind(item.get("filing_type"), headline, desc)
+            src_verification = determine_source_verification(src_type, exchange_disclosure_kind=exch_kind)
+            disc_origin = item.get("disclosure_origin")
+            has_full_text = bool(item.get("has_extracted_body")) or (
+                len(desc) >= 850 and len(re.split(r"[.!?]\s+", desc)) >= 3
+            )
+            if effective_item_type == "official_announcement":
+                if src_type == "SEC Regulatory Filing":
+                    ev_level = "official_regulatory_filing"
+                    ev_label = "SEC Regulatory Filing"
+                    ev_comp = (
+                        "Complete Filing / Release Text"
+                        if has_full_text
+                        else ("Filing Metadata / Summary Only" if not headline_only else "Headline Only")
+                    )
+                elif src_type == "Stock Exchange Filing":
+                    if exch_kind == "Company Press Release (Exchange-Submitted)":
+                        ev_level = "official_announcement"
+                        ev_label = "Exchange-Submitted Press Release"
+                        ev_comp = (
+                            "Complete Primary-Source Text"
+                            if has_full_text
+                            else ("Summary / Excerpt Only (Attachment Not Retrieved)" if not headline_only else "Headline Only (Attachment Not Retrieved)")
+                        )
+                    elif exch_kind == "Routine Exchange Announcement":
+                        ev_level = "official_announcement"
+                        ev_label = "Routine Exchange Announcement"
+                        ev_comp = (
+                            "Complete Notice Text"
+                            if has_full_text
+                            else ("Filing Metadata / Summary Only (Attachment Not Retrieved)" if not headline_only else "Headline Only (Attachment Not Retrieved)")
+                        )
+                    else:
+                        ev_level = "official_regulatory_filing"
+                        ev_label = "Exchange Statutory Filing"
+                        ev_comp = (
+                            "Complete Filing / Release Text"
+                            if has_full_text
+                            else ("Filing Metadata / Summary Only (Attachment Not Retrieved)" if not headline_only else "Headline Only (Attachment Not Retrieved)")
+                        )
+                else:
+                    if headline_only:
+                        ev_level = "headline_only"
+                        ev_label = "Headline Only"
+                        ev_comp = "Headline Only"
+                    elif has_full_text:
+                        ev_level = "official_announcement"
+                        ev_label = "Official Primary-Source Announcement"
+                        ev_comp = "Complete Primary-Source Text"
+                    else:
+                        ev_level = "official_announcement"
+                        ev_label = "Official Primary-Source Announcement"
+                        ev_comp = "Primary-Source Excerpt"
             elif headline_only:
                 ev_level = "headline_only"
-                ev_label = "Headline-Only Content"
-            elif len(desc) >= 240 and len(re.split(r"[.!?]\s+", desc)) >= 2:
+                ev_label = "Headline Only"
+                ev_comp = "Headline Only"
+            elif has_full_text:
                 ev_level = "full_article"
-                ev_label = "Full / Multi-Sentence Disclosure"
+                ev_label = "Full Article Text"
+                ev_comp = "Full Article Text"
             else:
                 ev_level = "snippet"
-                ev_label = "Headline + Search Snippet"
+                ev_label = "Partial Article Text / Search Snippet"
+                ev_comp = "Partial Article / Snippet"
 
             idx = len(deduped)
             record = {
                 "headline": headline,
                 "description": desc,
                 "source_name": src_name,
+                "source_type": src_type,
+                "source_verification": src_verification,
+                "exchange_disclosure_kind": exch_kind,
                 "source_url": norm_url,
+                "publisher_url": item.get("publisher_url"),
                 "published_dt": dt,
                 "published_at": _iso_utc(dt),
                 "published_display": _display_date(dt) or "Publication Date Unavailable",
@@ -1778,11 +2587,19 @@ class NewsSentimentService:
                 "headline_only": headline_only,
                 "evidence_level": ev_level,
                 "evidence_label": ev_label,
-                "item_type": item_type,
+                "evidence_completeness": ev_comp,
+                "item_type": effective_item_type,
+                "disclosure_origin": disc_origin or (
+                    "investor_relations" if src_type == "Investor Relations Announcement"
+                    else ("exchange_filing" if src_type == "Stock Exchange Filing"
+                          else ("regulatory_filing" if src_type == "SEC Regulatory Filing"
+                                else ("company_press_release" if effective_item_type == "official_announcement" else "news")))
+                ),
                 "filing_type": item.get("filing_type"),
                 "origin_feed": item.get("origin_feed") or "External Feed",
                 "corroborating_sources": [],
                 "corroborating_articles": [],
+                "syndicated_copies": [],
             }
             deduped.append(record)
             if norm_url:
@@ -1819,8 +2636,9 @@ class NewsSentimentService:
         description: str = "",
         filing_type: str | None = None,
         item_type: str = "news",
+        disclosure_origin: str | None = None,
     ) -> dict[str, Any]:
-        """Classify a company-specific item into accurate category + granular subtype + event_stage."""
+        """Classify an item's event category, subtype, and investor financial relevance independently from source type."""
         head_low = f" {headline} ".lower()
         combined = f" {headline} {description} {filing_type or ''} ".lower()
 
@@ -1830,22 +2648,42 @@ class NewsSentimentService:
                 "event_subtype": "Debt Financing / Securities Issuance",
                 "event_stage": None,
                 "is_material_corporate_event": True,
+                "financial_relevance_category": "Material Corporate Developments",
             }
 
         if any(kw in combined for kw in PROCEDURAL_FILING_KEYWORDS):
+            if item_type == "official_announcement" and disclosure_origin in {"regulatory_filing", "exchange_filing", None}:
+                return {
+                    "event_category": "Official Disclosures",
+                    "event_subtype": "Routine Statutory / Exchange Filing",
+                    "event_stage": None,
+                    "is_material_corporate_event": False,
+                    "financial_relevance_category": "General Company News",
+                }
             return {
-                "event_category": "Official Disclosures" if item_type == "official_announcement" else "General Corporate News",
-                "event_subtype": "Procedural / Routine Corporate Disclosure",
+                "event_category": "General Corporate News",
+                "event_subtype": "Routine Corporate / Shareholder Administration",
                 "event_stage": None,
                 "is_material_corporate_event": False,
+                "financial_relevance_category": "General Company News",
             }
 
         if any(kw in combined for kw in AWARD_RECOGNITION_KEYWORDS):
             return {
                 "event_category": "General Corporate News",
-                "event_subtype": "Recognition & Industry Award",
+                "event_subtype": "Recognition / General Company News",
                 "event_stage": None,
                 "is_material_corporate_event": False,
+                "financial_relevance_category": "General Company News",
+            }
+
+        if any(kw in combined for kw in PROMOTIONAL_MARKETING_KEYWORDS):
+            return {
+                "event_category": "Marketing and Promotional Announcements",
+                "event_subtype": "Marketing / Promotional Announcement",
+                "event_stage": None,
+                "is_material_corporate_event": False,
+                "financial_relevance_category": "Marketing and Promotional Announcements",
             }
 
         # Historical stock-price movement & trading commentary (NEVER Earnings Announcements!)
@@ -1855,9 +2693,13 @@ class NewsSentimentService:
                 "event_subtype": "Share-Price Movement & Trading Commentary",
                 "event_stage": None,
                 "is_material_corporate_event": False,
+                "financial_relevance_category": "General Company News",
             }
 
-        has_outlook = any(kw in combined for kw in OUTLOOK_OPINION_KEYWORDS)
+        has_outlook = (
+            any(kw in combined for kw in OUTLOOK_OPINION_KEYWORDS)
+            or bool(re.search(r"\bremains\s+(?:[\w'’.\-]+\s+){0,4}(?:favorite|top\s+pick|buy|bullish|bearish|sell|hold|undervalued|overvalued)\b", combined))
+        )
         has_actual_earnings = any(kw in combined for kw in EARNINGS_KEYWORDS)
         if has_outlook and not ("10-q" in combined or "10-k" in combined or "item 2.02" in combined or "earnings review" in head_low or "audited" in combined):
             return {
@@ -1865,6 +2707,7 @@ class NewsSentimentService:
                 "event_subtype": "Analyst Opinion / Valuation & Price Target",
                 "event_stage": None,
                 "is_material_corporate_event": False,
+                "financial_relevance_category": "General Company News",
             }
 
         # Check M&A (separate confirmed deals from speculation/early talks)
@@ -1877,9 +2720,10 @@ class NewsSentimentService:
                 "event_subtype": subtype,
                 "event_stage": stage,
                 "is_material_corporate_event": True,
+                "financial_relevance_category": "Material Corporate Developments",
             }
 
-        # Legal & Regulatory Developments before Product/Business so supplier interference/antitrust/lawsuits stand out
+        # Legal & Regulatory Developments before Product/Business so antitrust/lawsuits stand out
         reg_score = sum(1 for kw in REGULATORY_KEYWORDS if kw in combined)
         if reg_score > 0:
             is_lit = any(w in combined for w in ("countersuit", "lawsuit", "litigation", "sued", "court", "trade secret", "infringement"))
@@ -1888,6 +2732,7 @@ class NewsSentimentService:
                 "event_subtype": "Legal Dispute / Litigation" if is_lit else "Regulatory Action / Probe",
                 "event_stage": None,
                 "is_material_corporate_event": True,
+                "financial_relevance_category": "Material Corporate Developments",
             }
 
         # Management and Leadership Changes
@@ -1897,15 +2742,37 @@ class NewsSentimentService:
                 "event_subtype": "Executive / Board Appointment or Change",
                 "event_stage": None,
                 "is_material_corporate_event": True,
+                "financial_relevance_category": "Material Corporate Developments",
             }
 
-        # Product, Contract & Business Developments
-        if any(kw in combined for kw in PARTNERSHIP_PRODUCT_KEYWORDS):
+        # Operational Developments (manufacturing / plant / assembly facilities)
+        if any(kw in combined for kw in OPERATIONAL_KEYWORDS):
             return {
                 "event_category": "Product and Business Developments",
-                "event_subtype": "Contract / Partnership / Product Launch",
+                "event_subtype": "Operational Development",
                 "event_stage": None,
                 "is_material_corporate_event": True,
+                "financial_relevance_category": "Operational Developments",
+            }
+
+        # Strategic Contracts, Supply Deals & Partnerships vs Product / Service Launches
+        if any(kw in combined for kw in CONTRACT_PARTNERSHIP_KEYWORDS):
+            return {
+                "event_category": "Product and Business Developments",
+                "event_subtype": "Contract / Partnership / Strategic Development",
+                "event_stage": None,
+                "is_material_corporate_event": True,
+                "financial_relevance_category": "Material Corporate Developments",
+            }
+
+        if any(kw in combined for kw in PARTNERSHIP_PRODUCT_KEYWORDS):
+            has_disclosed_value = bool(_extract_financial_figures(combined))
+            return {
+                "event_category": "Product and Business Developments",
+                "event_subtype": "Product and Service Development",
+                "event_stage": None,
+                "is_material_corporate_event": has_disclosed_value,
+                "financial_relevance_category": "Product and Service Developments",
             }
 
         # Actual Earnings & Financial Results (never triggered on 'since last earnings')
@@ -1916,15 +2783,41 @@ class NewsSentimentService:
                 "event_subtype": "Actual Financial Results / Periodic Report",
                 "event_stage": None,
                 "is_material_corporate_event": True,
+                "financial_relevance_category": "Material Corporate Developments",
             }
 
         if item_type == "official_announcement":
-            sub = "Corporate Action / Dividend" if "dividend" in combined else "Official Corporate Disclosure"
+            has_cap_action = any(w in combined for w in ("dividend", "buyback", "repurchase", "stock split", "10-k", "10-q", "8-k", "form 4", "proxy"))
+            if disclosure_origin in {"regulatory_filing", "exchange_filing"} or has_cap_action:
+                if disclosure_origin == "company_press_release":
+                    sub = "Corporate Action / Dividend" if "dividend" in combined else "Corporate Capital / Governance Release"
+                elif disclosure_origin == "investor_relations":
+                    sub = "Corporate Action / Dividend" if "dividend" in combined else "Investor Financial Disclosure"
+                elif disclosure_origin == "exchange_filing":
+                    sub = "Corporate Action / Dividend" if "dividend" in combined else "Official Stock Exchange Filing"
+                else:
+                    sub = "Corporate Action / Dividend" if "dividend" in combined else "Official SEC / Statutory Filing"
+                return {
+                    "event_category": "Official Disclosures",
+                    "event_subtype": sub,
+                    "event_stage": None,
+                    "is_material_corporate_event": True,
+                    "financial_relevance_category": "Material Corporate Developments",
+                }
+            if disclosure_origin == "investor_relations":
+                return {
+                    "event_category": "General Corporate News",
+                    "event_subtype": "Investor Communications Update",
+                    "event_stage": None,
+                    "is_material_corporate_event": False,
+                    "financial_relevance_category": "General Company News",
+                }
             return {
-                "event_category": "Official Disclosures",
-                "event_subtype": sub,
+                "event_category": "General Corporate News",
+                "event_subtype": "Company Feature / Press Update",
                 "event_stage": None,
-                "is_material_corporate_event": True,
+                "is_material_corporate_event": False,
+                "financial_relevance_category": "General Company News",
             }
 
         if any(k in head_low for k in ("analyst", "cramer", "burry", "valuation", "buy ", "sell ", "hold ")):
@@ -1933,13 +2826,15 @@ class NewsSentimentService:
                 "event_subtype": "External Analyst / Investor Commentary",
                 "event_stage": None,
                 "is_material_corporate_event": False,
+                "financial_relevance_category": "General Company News",
             }
 
         return {
             "event_category": "General Corporate News",
-            "event_subtype": "Corporate Update / Research Study",
+            "event_subtype": "General Company News",
             "event_stage": None,
             "is_material_corporate_event": False,
+            "financial_relevance_category": "General Company News",
         }
 
     def _build_event_summaries(
@@ -1949,6 +2844,8 @@ class NewsSentimentService:
     ) -> list[dict[str, Any]]:
         """Generate grounded factual summaries strictly from verified evidence level (zero generic filler)."""
         ev_priority_map = {
+            "official_regulatory_filing": 4,
+            "official_announcement": 3,
             "official_filing": 3,
             "full_article": 2,
             "snippet": 1,
@@ -1961,6 +2858,7 @@ class NewsSentimentService:
             "Regulatory Developments": 3,
             "Management and Leadership Changes": 2,
             "Product and Business Developments": 2,
+            "Marketing and Promotional Announcements": 0,
             "General Corporate News": 1,
             "Analyst Opinions and Price Targets": 0,
             "Stock-Price Movement and Market Commentary": 0,
@@ -1968,6 +2866,7 @@ class NewsSentimentService:
         prioritized = sorted(
             scored_items,
             key=lambda x: (
+                1 if x.get("is_material_corporate_event") else 0,
                 cat_priority.get(x.get("event_category", ""), 0),
                 ev_priority_map.get(x.get("evidence_level", "headline_only"), 0),
                 x["published_dt"].timestamp(),
@@ -1981,15 +2880,20 @@ class NewsSentimentService:
             desc = item["description"]
             cat = item["event_category"]
             subtype = item.get("event_subtype") or cat
+            fin_rel = item.get("financial_relevance_category") or "General Company News"
+            src_type = item.get("source_type") or determine_source_type(item, cat)
+            src_verif = item.get("source_verification") or determine_source_verification(src_type)
             stage = item.get("event_stage")
             sent = item["sentiment"]
             ev_level = item.get("evidence_level") or "snippet"
-            ev_label = item.get("evidence_label") or "Headline + Search Snippet"
+            ev_label = item.get("evidence_label") or "Partial Article Text / Search Snippet"
+            ev_comp = item.get("evidence_completeness") or ev_label
+            is_hl_only = ev_level == "headline_only" or bool(item.get("headline_only"))
             comp_label = f"{identity['company_name']} ({identity['ticker']})"
             combined_low = f"{headline} {desc}".lower()
             terms = item.get("extracted_terms") or {}
 
-            if ev_level == "headline_only":
+            if is_hl_only:
                 fact_text = f"Headline only ({ev_label}): \"{headline}\". Full article text was not retrieved from the feed."
             else:
                 fact_text = desc if desc else headline
@@ -1998,20 +2902,24 @@ class NewsSentimentService:
                 if len(fact_text) > 420:
                     fact_text = fact_text[:417].rstrip() + "..."
 
-            figs = _extract_financial_figures(f"{headline}. {desc}")
+            figs = [] if is_hl_only else _extract_financial_figures(f"{headline}. {desc}")
             disclosed_financials = (
                 f"Figures explicitly reported: {', '.join(figs)}."
                 if figs
-                else "No deal size, contract value, or earnings impact was disclosed in the available evidence."
+                else (
+                    "Headline-only item — financial impact and underlying figures were not retrieved."
+                    if is_hl_only
+                    else "No deal size, contract value, or earnings impact was disclosed in the available evidence."
+                )
             )
 
-            # Event-specific relevance and implications grounded strictly in event evidence
-            if ev_level == "headline_only" and cat in {"Stock-Price Movement and Market Commentary", "Analyst Opinions and Price Targets", "General Corporate News"}:
+            # Enforce strict headline-only guardrail across ALL event categories (never infer unsupported claims)
+            if is_hl_only:
                 relevance = (
-                    f"Only a headline is available for {comp_label}; it references '{headline}' without detailed company fundamentals."
+                    f"Headline-only reference ({src_type}) involving {comp_label}; full details and financial context were not retrieved."
                 )
                 implication = (
-                    "Insufficient evidence in the available headline-only feed to determine operational causes, financial figures, or fundamental impact."
+                    "Insufficient evidence in this headline-only feed to determine business causes, financial impact, or investment implications."
                 )
             elif subtype == "Debt Financing / Securities Issuance":
                 series_cnt = terms.get("series_count")
@@ -2091,15 +2999,42 @@ class NewsSentimentService:
                 implication = (
                     "Analyst estimates and valuation opinions carry uncertainty and do not constitute confirmed company guidance."
                 )
-            elif cat == "Official Disclosures":
+            elif cat == "Marketing and Promotional Announcements":
                 relevance = (
-                    f"Official regulatory/exchange filing ({subtype}) submitted by {comp_label}."
+                    f"Promotional or marketing announcement ({src_type}) for {comp_label}; brand engagement update rather than a direct financial disclosure."
                 )
                 implication = (
-                    f"Disclosed details ({', '.join(figs)}) originate directly from an official filing."
-                    if figs
-                    else "Statutory filing submitted to exchange/regulator; consult primary attachment for full terms."
+                    "Routine marketing or content promotions typically do not establish standalone material financial impact without disclosed commercial terms."
                 )
+            elif cat == "Official Disclosures":
+                if src_type == "Company Newsroom / Press Release":
+                    relevance = f"Official company newsroom press release ({subtype}) published by {comp_label}."
+                    implication = (
+                        f"Disclosed details ({', '.join(figs)}) originate directly from the company's official newsroom release."
+                        if figs
+                        else "Official company press release published directly by the company newsroom."
+                    )
+                elif src_type == "Investor Relations Announcement":
+                    relevance = f"Official investor relations announcement ({subtype}) published by {comp_label}."
+                    implication = (
+                        f"Disclosed details ({', '.join(figs)}) originate directly from an investor relations release."
+                        if figs
+                        else "Official investor relations communication; consult full release or filings for financial terms."
+                    )
+                elif src_type == "Stock Exchange Filing":
+                    relevance = f"Official stock exchange filing ({subtype}) submitted by {comp_label}."
+                    implication = (
+                        f"Disclosed details ({', '.join(figs)}) originate directly from an exchange-submitted disclosure."
+                        if figs
+                        else "Exchange-submitted disclosure; consult primary exchange attachment for complete terms."
+                    )
+                else:
+                    relevance = f"Official SEC regulatory filing ({subtype}) submitted by {comp_label}."
+                    implication = (
+                        f"Disclosed details ({', '.join(figs)}) originate directly from an SEC regulatory filing."
+                        if figs
+                        else "Regulatory filing submitted to the SEC; consult primary filing attachment for full terms."
+                    )
             else:
                 relevance = (
                     f"Company-specific corporate update concerning {comp_label} based on {ev_label.lower()}."
@@ -2120,10 +3055,14 @@ class NewsSentimentService:
                 "event_title": headline,
                 "event_category": cat,
                 "event_subtype": subtype,
+                "financial_relevance_category": fin_rel,
+                "source_type": src_type,
+                "source_verification": src_verif,
                 "event_stage": stage,
                 "evidence_level": ev_level,
                 "evidence_label": ev_label,
-                "item_type_label": "Official Announcement" if item["item_type"] == "official_announcement" else "Financial News",
+                "evidence_completeness": ev_comp,
+                "item_type_label": src_type,
                 "company": comp_label,
                 "what_happened": fact_text,
                 "disclosed_financials": disclosed_financials,
@@ -2161,9 +3100,115 @@ class NewsSentimentService:
         est_markers = ("estimate", "estimated", "approx", "approximately", "up to", "around", "about", "nearly", "roughly", "~")
         completed_stage_kw = ("completed", "closed", "finalized", "concluded", "approved")
         pending_stage_kw = ("pending approval", "awaiting approval", "early talks", "in talks", "preliminary", "proposed", "rejected", "blocked", "cancelled", "canceled")
-        date_pat = re.compile(r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:,?\s+20\d{2})?\b", re.I)
+        date_pat = re.compile(
+            r"\b(?:"
+            r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}(?:,?\s+20\d{2})?"
+            r"|\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?(?:,?\s+20\d{2})?"
+            r"|20\d{2}-\d{2}-\d{2}"
+            r")\b",
+            re.I,
+        )
         emp_pat = re.compile(r"\b(\d[\d,]{1,6})\s+(?:employees|workers|staff|jobs)\b", re.I)
         deal_val_pat = re.compile(r"(?:\$|USD\s?|₹|INR\s?|EUR\s?|€)\s?\d+(?:[.,]\d+)?\s?(?:billion|million|crore|lakh|mn|bn|B|M)", re.I)
+
+        month_lookup = {
+            "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+            "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+            "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+            "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+        }
+
+        def _normalize_date_tokens(text_val: str, fallback_yr: int | None = None) -> dict[str, str]:
+            """Map equivalent date strings (e.g. 'December 08, 2026', 'December 8, 2026', 'Dec 8') to canonical keys."""
+            out: dict[str, str] = {}
+            for raw_m in date_pat.findall(text_val):
+                cleaned = re.sub(r"[.,]+", " ", raw_m).strip()
+                if re.match(r"^20\d{2}-\d{2}-\d{2}$", cleaned):
+                    out[cleaned] = raw_m.strip()
+                    continue
+                parts = cleaned.split()
+                mon = None
+                day = None
+                yr = None
+                for p in parts:
+                    pl = p.lower()
+                    if pl in month_lookup:
+                        mon = month_lookup[pl]
+                    elif re.match(r"^20\d{2}$", p):
+                        yr = int(p)
+                    elif re.match(r"^\d{1,2}$", p):
+                        d_cand = int(p)
+                        if 1 <= d_cand <= 31:
+                            day = d_cand
+                if mon and day:
+                    eff_yr = yr or fallback_yr
+                    key = f"{eff_yr:04d}-{mon:02d}-{day:02d}" if eff_yr else f"--{mon:02d}-{day:02d}"
+                    out[key] = raw_m.strip()
+            return out
+
+        def _normalize_measurement_tokens(text_val: str) -> dict[tuple[str, str, float], str]:
+            """Normalize currencies, numeric scales (K/M/B/crore/lakh -> base millions), and percentages."""
+            out: dict[tuple[str, str, float], str] = {}
+            money_pat = re.compile(
+                r"(US\$|\$|USD\s?|₹|INR\s?|EUR\s?|€|£|GBP\s?)\s*(\d[\d,]*(?:\.\d+)?)\s*(billion|bn|b|million|mn|m|thousand|k|crore|cr|lakh)?\b",
+                re.I,
+            )
+            for m in money_pat.finditer(text_val):
+                raw_s = m.group(0).strip()
+                cur = (
+                    m.group(1).upper()
+                    .replace("US$", "USD").replace("$", "USD")
+                    .replace("₹", "INR").replace("€", "EUR").replace("£", "GBP")
+                    .strip()
+                )
+                num = float(m.group(2).replace(",", ""))
+                unit = (m.group(3) or "").lower()
+                if unit in {"b", "bn", "billion"}:
+                    val_m = num * 1000.0
+                elif unit in {"m", "mn", "million"}:
+                    val_m = num
+                elif unit in {"k", "thousand"}:
+                    val_m = num / 1000.0
+                elif unit in {"crore", "cr"}:
+                    val_m = num * 10.0
+                elif unit == "lakh":
+                    val_m = num * 0.1
+                elif num >= 100_000:
+                    val_m = num / 1_000_000.0
+                else:
+                    val_m = num
+                    cur = f"{cur}_RAW"
+                out[("MONEY", cur, round(val_m, 2))] = raw_s
+
+            for m in re.finditer(r"(\d[\d,]*(?:\.\d+)?)\s*(%|percent|pct)\b", text_val, re.I):
+                val_p = round(float(m.group(1).replace(",", "")), 2)
+                out[("PCT", "%", val_p)] = m.group(0).strip()
+            return out
+
+        def _find_measurement_discrepancies(
+            map_a: dict[tuple[str, str, float], str],
+            map_b: dict[tuple[str, str, float], str],
+            only_money: bool = False,
+        ) -> tuple[list[str], list[str]]:
+            """Return raw conflicting representations if normalized values for the same (kind, unit) diverge beyond 1%."""
+            kinds_units = (
+                {(k, u) for k, u, _ in map_a if (not only_money or k == "MONEY")}
+                & {(k, u) for k, u, _ in map_b if (not only_money or k == "MONEY")}
+            )
+            diff_a: list[str] = []
+            diff_b: list[str] = []
+            for k, u in sorted(kinds_units):
+                va_list = [(v, raw) for (kk, uu, v), raw in map_a.items() if kk == k and uu == u]
+                vb_list = [(v, raw) for (kk, uu, v), raw in map_b.items() if kk == k and uu == u]
+                for va, ra in va_list:
+                    tol = max(abs(va) * 0.01, 1e-4 if k == "MONEY" else 0.05)
+                    if not any(abs(va - vb) <= tol for vb, _ in vb_list):
+                        diff_a.append(ra)
+                for vb, rb in vb_list:
+                    tol = max(abs(vb) * 0.01, 1e-4 if k == "MONEY" else 0.05)
+                    if not any(abs(vb - va) <= tol for va, _ in va_list):
+                        diff_b.append(rb)
+            return diff_a, diff_b
 
         def _extract_claim(doc: dict[str, Any]) -> str:
             h = str(doc.get("headline") or "").strip()
@@ -2216,9 +3261,10 @@ class NewsSentimentService:
             a_is_est = any(m in txt_a for m in est_markers)
             b_is_est = any(m in txt_b for m in est_markers)
 
-            vals_a = {v.strip().lower() for v in deal_val_pat.findall(txt_a)}
-            vals_b = {v.strip().lower() for v in deal_val_pat.findall(txt_b)}
-            deal_conflict = bool(vals_a and vals_b and vals_a != vals_b and not (a_is_est ^ b_is_est))
+            meas_a = _normalize_measurement_tokens(txt_a)
+            meas_b = _normalize_measurement_tokens(txt_b)
+            money_diff_a, money_diff_b = _find_measurement_discrepancies(meas_a, meas_b, only_money=True)
+            deal_conflict = bool(money_diff_a and money_diff_b and not (a_is_est ^ b_is_est))
 
             emps_a = {int(n.replace(",", "")) for n in emp_pat.findall(txt_a)}
             emps_b = {int(n.replace(",", "")) for n in emp_pat.findall(txt_b)}
@@ -2228,8 +3274,10 @@ class NewsSentimentService:
                 and (max(emps_a | emps_b) > min(emps_a | emps_b) * 1.15)
             )
 
-            dates_a = {d.strip().lower() for d in date_pat.findall(txt_a)}
-            dates_b = {d.strip().lower() for d in date_pat.findall(txt_b)}
+            date_map_a = _normalize_date_tokens(txt_a, fallback_yr=dt_a.year)
+            date_map_b = _normalize_date_tokens(txt_b, fallback_yr=dt_b.year)
+            dates_a = set(date_map_a.keys())
+            dates_b = set(date_map_b.keys())
             date_conflict = bool(dates_a and dates_b and dates_a != dates_b)
 
             a_done = any(k in txt_a for k in completed_stage_kw) and not any(k in txt_a for k in pending_stage_kw)
@@ -2253,13 +3301,12 @@ class NewsSentimentService:
             b_neg_fact = bool(words_b & NEGATIVE_FACT_VERBS) and not bool(words_b & POSITIVE_FACT_VERBS)
             opposing_facts = ((a_pos_fact and b_neg_fact) or (a_neg_fact and b_pos_fact)) and days_apart <= 1.0
 
-            a_figs = set(_extract_financial_figures(f"{a['headline']} {a.get('description') or ''}"))
-            b_figs = set(_extract_financial_figures(f"{b['headline']} {b.get('description') or ''}"))
+            all_diff_a, all_diff_b = _find_measurement_discrepancies(meas_a, meas_b, only_money=False)
             fin_num_conflict = bool(
                 not deal_conflict and not emp_conflict
-                and a_figs and b_figs and a_figs != b_figs
+                and all_diff_a and all_diff_b
                 and not (a_is_est ^ b_is_est)
-                and ({"earnings", "revenue", "profit", "eps", "deal", "employees"} & shared)
+                and ({"earnings", "revenue", "profit", "eps", "deal", "employees", "notes", "debt", "investment", "partnership"} & shared)
                 and days_apart <= 1.0
             )
 
@@ -2275,28 +3322,40 @@ class NewsSentimentService:
 
             if deal_conflict:
                 subj = "Reported acquisition / transaction value"
-                diff_desc = f"Sources report conflicting monetary values ({', '.join(sorted(vals_a)[:2])} vs {', '.join(sorted(vals_b)[:2])})."
+                disp_a = ", ".join(money_diff_a[:2])
+                disp_b = ", ".join(money_diff_b[:2])
+                diff_desc = f"Sources report conflicting monetary values ({disp_a} vs {disp_b})."
             elif emp_conflict:
                 subj = "Reported workforce / employee count"
                 diff_desc = f"Sources report incompatible employee counts ({sorted(emps_a)[0]:,} vs {sorted(emps_b)[0]:,})."
             elif date_conflict:
                 subj = "Reported event / timeline date"
-                diff_desc = f"Sources cite conflicting event dates ({', '.join(sorted(dates_a)[:1])} vs {', '.join(sorted(dates_b)[:1])})."
+                disp_da = ", ".join(f"{date_map_a[k]} ({k})" for k in sorted(dates_a)[:1])
+                disp_db = ", ".join(f"{date_map_b[k]} ({k})" for k in sorted(dates_b)[:1])
+                diff_desc = f"Sources cite conflicting event dates ({disp_da} vs {disp_db})."
             elif stage_conflict:
                 subj = "Reported completion / approval status"
                 diff_desc = f"One report states completion/approval while the other describes the development as pending, early-stage, or blocked ({a['source_name']} vs {b['source_name']})."
             elif fin_num_conflict:
                 subj = "Reported financial figures"
-                diff_desc = f"Reported figures differ across accounts ({', '.join(sorted(a_figs)[:2])} vs {', '.join(sorted(b_figs)[:2])})."
+                diff_desc = f"Normalized reported figures differ across accounts ({', '.join(all_diff_a[:2])} vs {', '.join(all_diff_b[:2])})."
             else:
                 subj = "Reported factual outcome"
                 diff_desc = f"Incompatible factual outcomes reported on {', '.join(sorted(shared)[:3])} ({a['source_name']} vs {b['source_name']})."
 
             both_headline_only = bool(a.get("headline_only") and b.get("headline_only"))
             if both_headline_only:
-                c_type = "Insufficient evidence to determine a conflict"
-                res_status = "Unresolved (Headline-only accounts)"
-                res_exp = "Both items lack full article text; verify against the original corporate filing."
+                uncertainties.append({
+                    "uncertainty_type": "Insufficient Evidence to Determine a Conflict",
+                    "headline": f"{a['headline']} vs {b['headline']}",
+                    "source_name": f"{a['source_name']} / {b['source_name']}",
+                    "published_at": a.get("published_display") or _display_date(dt_a) or "Publication Date Unavailable",
+                    "reason": (
+                        f"Apparent discrepancy on {subj.lower()} ({diff_desc}) involves headline-only items without full article text; "
+                        "classified as insufficient evidence rather than a confirmed factual conflict."
+                    ),
+                })
+                return
             elif days_apart <= 0.5 and (a.get("item_type") != b.get("item_type") or deal_conflict or emp_conflict or opposing_facts):
                 c_type = "Verified factual discrepancy"
                 res_status = "Confirmed contradiction"
@@ -2369,7 +3428,7 @@ class NewsSentimentService:
                         f"Uses tentative/early-stage phrasing ({', '.join(matched_spec[:2])}); final terms, scope, or completion remain unconfirmed."
                     ),
                 })
-            if item.get("headline_only"):
+            if item.get("evidence_level") == "headline_only":
                 headline_only_cnt += 1
             if item.get("url_missing"):
                 missing_url_cnt += 1
@@ -2436,6 +3495,7 @@ class NewsSentimentService:
         market: str = "US",
         days_back: int = 30,
         use_cache: bool = True,
+        reference_now: datetime | None = None,
     ) -> dict[str, Any]:
         """Run complete Module 5 News & Sentiment Analysis for the target company."""
         if not self.model_loaded:
@@ -2454,19 +3514,25 @@ class NewsSentimentService:
         aliases = self._build_company_aliases(identity)
         fetched = self.fetch_company_news_and_announcements(identity, days_back=days_back)
 
-        ref_now = _parse_datetime(fetched.get("retrieved_at")) or datetime.now(timezone.utc)
+        ref_now = reference_now or _parse_datetime(fetched.get("retrieved_at")) or datetime.now(timezone.utc)
+        official_root = None
+        site_cand = identity.get("website") or identity.get("ir_website")
+        if site_cand:
+            h_p = urllib.parse.urlparse(site_cand).netloc.lower()
+            official_root = h_p[4:] if h_p.startswith("www.") else h_p
         deduped_valid, filter_stats = self.deduplicate_items(
             fetched["raw_items"],
             max_age_days=days_back,
             reference_now=ref_now,
             aliases=aliases,
+            official_domain=official_root,
         )
 
         company_specific_items: list[dict[str, Any]] = []
         peer_industry_items: list[dict[str, Any]] = []
         irrelevant_count = filter_stats.get("excluded_invalid_headline", 0)
 
-        sentiment_counts = {"positive": 0, "negative": 0, "neutral": 0, "mixed": 0}
+        sentiment_counts = {"positive": 0, "negative": 0, "neutral": 0}
         event_counts = {cat: 0 for cat in EVENT_CATEGORIES}
         retained_by_origin: dict[str, int] = {}
         peer_by_origin: dict[str, int] = {}
@@ -2481,10 +3547,23 @@ class NewsSentimentService:
             ev_level = item.get("evidence_level") or "snippet"
             analysis_text = f"{headline}. {desc}".strip() if (desc and not item.get("headline_only")) else headline
             pred = self.predict_sentiment(analysis_text, evidence_level=ev_level, headline=headline)
-            evt = self.classify_corporate_event(headline, desc, item.get("filing_type"), item["item_type"])
+            evt = self.classify_corporate_event(
+                headline,
+                desc,
+                item.get("filing_type"),
+                item["item_type"],
+                disclosure_origin=item.get("disclosure_origin"),
+            )
+            src_type = determine_source_type(item, evt["event_category"], official_domain=official_root)
+            src_verif = determine_source_verification(
+                src_type,
+                exchange_disclosure_kind=item.get("exchange_disclosure_kind"),
+            )
 
             enriched = {
                 **item,
+                "source_type": src_type,
+                "source_verification": src_verif,
                 "relevance_category": rel_type,
                 "relevance_reason": rel["reason"],
                 "sentiment": pred["sentiment"],
@@ -2494,6 +3573,7 @@ class NewsSentimentService:
                 "probabilities": pred["probabilities"],
                 "event_category": evt["event_category"],
                 "event_subtype": evt["event_subtype"],
+                "financial_relevance_category": evt.get("financial_relevance_category") or "General Company News",
                 "event_stage": evt.get("event_stage"),
                 "is_material_corporate_event": evt["is_material_corporate_event"],
             }
@@ -2533,57 +3613,223 @@ class NewsSentimentService:
         official_announcements = [x for x in company_specific_items if x["item_type"] == "official_announcement"]
         news_articles = [x for x in company_specific_items if x["item_type"] != "official_announcement"]
 
-        def _compute_bucket_sentiment(bucket_items: list[dict[str, Any]]) -> dict[str, Any]:
-            n = len(bucket_items)
-            c = {"positive": 0, "negative": 0, "neutral": 0, "mixed": 0}
-            for bi in bucket_items:
-                s_k = bi.get("sentiment", "neutral")
-                c[s_k] = c.get(s_k, 0) + 1
-            if n == 0:
-                return {"count": 0, "counts": c, "net_sentiment_score": 0.0, "overall_sentiment": "No Coverage"}
-            sc = round((c["positive"] - c["negative"]) / n, 4)
-            pp = (c["positive"] / n) * 100.0
-            np_pct = (c["negative"] / n) * 100.0
-            if c["mixed"] > 0 and c["mixed"] >= max(c["positive"], c["negative"]):
-                lbl = "Mixed"
-            elif c["positive"] > 0 and c["negative"] > 0 and abs(pp - np_pct) <= 12.0:
-                lbl = "Mixed"
-            elif sc >= 0.25 and c["positive"] > c["negative"]:
-                lbl = "Positive"
-            elif 0.08 <= sc < 0.25 and c["positive"] > c["negative"]:
-                lbl = "Slightly Positive"
-            elif sc <= -0.25 and c["negative"] > c["positive"]:
-                lbl = "Negative"
-            elif -0.25 < sc <= -0.08 and c["negative"] > c["positive"]:
-                lbl = "Slightly Negative"
+        # Group cross-source coverage describing the same underlying real-world event
+        # (e.g., official Micron partnership release + secondary Barron's/Reuters deal story)
+        # while retaining every individual source record and original URL.
+        money_event_pat = re.compile(
+            r"(US\$|\$|USD\s?|₹|INR\s?|EUR\s?|€)\s*(\d[\d,]*(?:\.\d+)?)\s*(billion|bn|b|million|mn|m|crore|cr|lakh)\b",
+            re.I,
+        )
+
+        def _event_money_keys(text_v: str) -> set[tuple[str, float]]:
+            keys: set[tuple[str, float]] = set()
+            for mm in money_event_pat.finditer(text_v or ""):
+                cur = mm.group(1).upper().replace("US$", "USD").replace("$", "USD").replace("₹", "INR").replace("€", "EUR").strip()
+                val = float(mm.group(2).replace(",", ""))
+                unit = mm.group(3).lower()
+                if unit in {"b", "bn", "billion"}:
+                    val *= 1000.0
+                elif unit in {"crore", "cr"}:
+                    val *= 10.0
+                elif unit == "lakh":
+                    val *= 0.1
+                keys.add((cur, round(val, 1)))
+            return keys
+
+        def _event_entity_tokens(doc_item: dict[str, Any]) -> set[str]:
+            raw_txt = f"{doc_item.get('headline', '')} {str(doc_item.get('description', ''))[:200]}"
+            caps = re.findall(r"\b[A-Z][A-Za-z0-9]{2,}\b", raw_txt)
+            ignore_e = (
+                ignore_ev_toks | STOPWORDS | LEGAL_SUFFIXES
+                | {
+                    "sec", "form", "newsroom", "official", "press", "release", "update", "reuters",
+                    "bloomberg", "cnbc", "barrons", "why", "how", "what", "the", "new", "billion",
+                    "million", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+                    "january", "february", "march", "april", "june", "july", "august", "september", "october", "november", "december",
+                    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+                    "stock", "tech", "big", "favorite", "remains", "american", "made", "jumps",
+                }
+            )
+            return {c.lower() for c in caps if c.lower() not in ignore_e}
+
+        event_clusters: list[dict[str, Any]] = []
+        ignore_ev_toks = aliases.get("core_words", set()) | {aliases.get("ticker", "")} | STOPWORDS | LEGAL_SUFFIXES
+        for x in company_specific_items:
+            x_title = _title_tokens(x["headline"], extra_ignore=ignore_ev_toks, canonicalize=True)
+            x_body = _title_tokens(
+                f"{x['headline']} {str(x.get('description', ''))[:320]}",
+                extra_ignore=ignore_ev_toks,
+                canonicalize=True,
+            )
+            x_ents = _event_entity_tokens(x)
+            x_money = _event_money_keys(f"{x['headline']} {x.get('description', '')}")
+            x_dt = x["published_dt"]
+            matched_cluster = None
+            for cl in event_clusters:
+                if abs((x_dt - cl["rep_dt"]).total_seconds()) > 4 * 86400:
+                    continue
+                sh_title = x_title & cl["title_toks"]
+                sh_body = x_body & cl["body_toks"]
+                sh_ents = x_ents & cl["entities"]
+                sh_money = x_money & cl["money"]
+
+                title_overlap_ratio = len(sh_title) / max(min(len(x_title), len(cl["title_toks"])), 1)
+                is_strong_title_match = len(sh_title) >= 3 and title_overlap_ratio >= 0.45
+                is_entity_topic_match = bool(sh_ents) and (
+                    bool(sh_money)
+                    or len(sh_body) >= 3
+                    or (x.get("event_category") == cl["event_category"] and len(sh_body) >= 2)
+                )
+                is_filing_money_match = bool(sh_money) and len(sh_body) >= 2 and bool(
+                    x.get("item_type") == "official_announcement" or cl["has_official"]
+                )
+                if is_strong_title_match or is_entity_topic_match or is_filing_money_match:
+                    matched_cluster = cl
+                    break
+
+            if matched_cluster is None:
+                gid = f"evt_{len(event_clusters) + 1}"
+                matched_cluster = {
+                    "event_id": gid,
+                    "title_toks": set(x_title),
+                    "body_toks": set(x_body),
+                    "entities": set(x_ents),
+                    "money": set(x_money),
+                    "rep_dt": x_dt,
+                    "event_category": x.get("event_category"),
+                    "has_official": x.get("item_type") == "official_announcement",
+                    "items": [],
+                }
+                event_clusters.append(matched_cluster)
             else:
-                lbl = "Neutral"
-            return {"count": n, "counts": c, "net_sentiment_score": sc, "overall_sentiment": lbl}
+                matched_cluster["title_toks"] |= x_title
+                matched_cluster["body_toks"] |= x_body
+                matched_cluster["entities"] |= x_ents
+                matched_cluster["money"] |= x_money
+                matched_cluster["has_official"] = matched_cluster["has_official"] or (x.get("item_type") == "official_announcement")
+            matched_cluster["items"].append(x)
+            x["unique_event_id"] = matched_cluster["event_id"]
+
+        underlying_events: list[dict[str, Any]] = []
+        all_distinct_sources: set[str] = set()
+        underlying_event_counts: dict[str, int] = {cat: 0 for cat in EVENT_CATEGORIES}
+        financial_relevance_counts: dict[str, int] = {cat: 0 for cat in FINANCIAL_RELEVANCE_CATEGORIES}
+        source_type_counts: dict[str, int] = {st: 0 for st in SOURCE_TYPES}
+
+        for cl in event_clusters:
+            cl_items = cl["items"]
+            cl_sources: set[str] = set()
+            cl_source_records: list[dict[str, Any]] = []
+            for ci in cl_items:
+                sn = ci.get("source_name")
+                if sn and sn != "Unknown Source":
+                    cl_sources.add(sn)
+                    all_distinct_sources.add(sn)
+                cl_source_records.append({
+                    "source_name": sn,
+                    "source_type": ci.get("source_type"),
+                    "headline": ci.get("headline"),
+                    "published_at": ci.get("published_display"),
+                    "source_url": ci.get("source_url"),
+                })
+                for ca in (ci.get("corroborating_articles") or []):
+                    csn = ca.get("source_name")
+                    if csn and csn != "Unknown Source":
+                        cl_sources.add(csn)
+                        all_distinct_sources.add(csn)
+
+            # Canonical event title prefers official primary source / highest evidence item
+            rep_item = max(
+                cl_items,
+                key=lambda i: (1 if i.get("item_type") == "official_announcement" else 0, 0 if i.get("headline_only") else 1),
+            )
+            cl_cat = rep_item.get("event_category") or "General Corporate News"
+            underlying_event_counts[cl_cat] = underlying_event_counts.get(cl_cat, 0) + 1
+
+            for ci in cl_items:
+                ci["underlying_event_title"] = rep_item.get("headline")
+                ci["independent_source_count"] = max(len(cl_sources), 1)
+                fin_cat = ci.get("financial_relevance_category") or "General Company News"
+                financial_relevance_counts[fin_cat] = financial_relevance_counts.get(fin_cat, 0) + 1
+                st_cat = ci.get("source_type") or "Secondary Financial News"
+                source_type_counts[st_cat] = source_type_counts.get(st_cat, 0) + 1
+
+            underlying_events.append({
+                "event_id": cl["event_id"],
+                "event_title": rep_item.get("headline"),
+                "event_category": cl_cat,
+                "financial_relevance_category": rep_item.get("financial_relevance_category") or "General Company News",
+                "retained_article_count": len(cl_items),
+                "independent_source_count": max(len(cl_sources), 1),
+                "independent_sources": sorted(cl_sources),
+                "source_types": sorted({str(ci.get("source_type") or "") for ci in cl_items if ci.get("source_type")}),
+                "sources": cl_source_records,
+            })
+
+        unique_event_count = len(underlying_events)
+        independent_source_count = len(all_distinct_sources)
+
+        official_evidence_counts = {
+            "complete_text": sum(
+                1 for x in official_announcements
+                if "complete" in str(x.get("evidence_completeness") or "").lower()
+            ),
+            "summary_or_metadata_only": sum(
+                1 for x in official_announcements
+                if not x.get("headline_only") and "complete" not in str(x.get("evidence_completeness") or "").lower()
+            ),
+            "headline_only": sum(
+                1 for x in official_announcements if x.get("headline_only") or x.get("evidence_level") == "headline_only"
+            ),
+            "total": len(official_announcements),
+        }
+        secondary_news_evidence_counts = {
+            "full_article": sum(1 for x in news_articles if x.get("evidence_level") == "full_article"),
+            "snippet": sum(1 for x in news_articles if x.get("evidence_level") == "snippet"),
+            "headline_only": sum(1 for x in news_articles if x.get("evidence_level") == "headline_only"),
+            "total": len(news_articles),
+        }
+        evidence_counts = {
+            "official_regulatory_filing": sum(
+                1 for x in company_specific_items
+                if x.get("evidence_level") in {"official_regulatory_filing", "official_filing"}
+            ),
+            "official_announcement": sum(
+                1 for x in company_specific_items if x.get("evidence_level") == "official_announcement"
+            ),
+            "full_article": sum(
+                1 for x in company_specific_items if x.get("evidence_level") == "full_article"
+            ),
+            "snippet": sum(
+                1 for x in company_specific_items if x.get("evidence_level") == "snippet"
+            ),
+            "headline_only": sum(
+                1 for x in company_specific_items if x.get("evidence_level") == "headline_only"
+            ),
+        }
 
         commentary_cats = {"Analyst Opinions and Price Targets", "Stock-Price Movement and Market Commentary"}
-        corp_items = [x for x in company_specific_items if x.get("event_category") not in commentary_cats]
+        fin_news_items = [x for x in news_articles if x.get("source_type") == "Secondary Financial News"]
+        all_corp_items = [x for x in company_specific_items if x.get("event_category") not in commentary_cats]
+        material_corp_items = [x for x in all_corp_items if x.get("is_material_corporate_event")]
+        # Prioritize material corporate & operational developments so promotional/award announcements never dilute financial tone
+        corp_items = material_corp_items or all_corp_items
         mkt_items = [x for x in company_specific_items if x.get("event_category") in commentary_cats]
-        corp_dim = _compute_bucket_sentiment(corp_items)
-        mkt_dim = _compute_bucket_sentiment(mkt_items)
 
-        if total_items > 0:
-            pos_pct = round((sentiment_counts["positive"] / total_items) * 100.0, 1)
-            neg_pct = round((sentiment_counts["negative"] / total_items) * 100.0, 1)
-            mix_pct = round((sentiment_counts["mixed"] / total_items) * 100.0, 1)
-            neu_pct = round(max(0.0, 100.0 - pos_pct - neg_pct - mix_pct), 1)
-            net_score = round((sentiment_counts["positive"] - sentiment_counts["negative"]) / total_items, 4)
-            if sentiment_counts["positive"] > 0 and sentiment_counts["negative"] > 0 and abs(pos_pct - neg_pct) <= 12.0:
-                overall_sentiment = "Mixed"
-            elif net_score >= 0.12 and sentiment_counts["positive"] > sentiment_counts["negative"]:
-                overall_sentiment = "Positive" if net_score >= 0.25 else "Slightly Positive"
-            elif net_score <= -0.12 and sentiment_counts["negative"] > sentiment_counts["positive"]:
-                overall_sentiment = "Negative" if net_score <= -0.25 else "Slightly Negative"
-            else:
-                overall_sentiment = "Neutral"
-        else:
-            pos_pct = neg_pct = mix_pct = neu_pct = 0.0
-            net_score = 0.0
-            overall_sentiment = "No Recent Company-Specific Coverage"
+        fin_news_dim = compute_sentiment_bucket(fin_news_items, empty_label="No Coverage")
+        corp_dim = compute_sentiment_bucket(corp_items, empty_label="No Coverage")
+        mkt_dim = compute_sentiment_bucket(mkt_items, empty_label="No Coverage")
+        official_dim = compute_sentiment_bucket(official_announcements, empty_label="No Coverage")
+        overall_bucket = compute_sentiment_bucket(
+            company_specific_items,
+            empty_label="No Recent Company-Specific Coverage",
+        )
+        overall_sentiment = overall_bucket["overall_sentiment"]
+        net_score = overall_bucket["net_sentiment_score"]
+        pos_pct = overall_bucket["percentages"]["positive"]
+        neg_pct = overall_bucket["percentages"]["negative"]
+        neu_pct = overall_bucket["percentages"]["neutral"]
+        sentiment_counts = overall_bucket["counts"]
 
         event_summaries = self._build_event_summaries(company_specific_items, identity)
         conflict_report = self.detect_conflicts_and_uncertainties(
@@ -2613,21 +3859,23 @@ class NewsSentimentService:
             )
         else:
             top_evt = max(event_counts.items(), key=lambda kv: kv[1])[0]
-            hl_cnt = sum(1 for x in company_specific_items if x.get("evidence_level") == "headline_only")
+            hl_cnt = evidence_counts["headline_only"]
             partial_feed_warn = (
                 f" Coverage is partial because {', '.join(failed_sources)} returned an unavailable/error response."
                 if failed_sources
                 else ""
             )
             exec_summary = (
-                f"{overall_sentiment} media sentiment based on {total_items} verified company-specific item(s) "
-                f"within the {days_back}-day window ({len(news_articles)} financial news article(s) and {len(official_announcements)} "
-                f"official disclosure(s)) for {identity['company_name']} ({identity['ticker']}). "
-                f"Distribution: {pos_pct}% positive, {neu_pct}% neutral, {mix_pct}% mixed, {neg_pct}% negative "
+                f"{overall_sentiment} all-source overall sentiment based on {total_items} verified company-specific item(s) "
+                f"({unique_event_count} unique underlying event(s) from {independent_source_count} independent source(s)) "
+                f"within the {days_back}-day window ({len(news_articles)} news/commentary article(s) and {len(official_announcements)} "
+                f"official announcement/filing(s)) for {identity['company_name']} ({identity['ticker']}). "
+                f"Distribution: {pos_pct}% positive, {neu_pct}% neutral, {neg_pct}% negative "
                 f"(net sentiment score: {net_score:+.2f}; {hl_cnt} headline-only item(s)). "
-                f"Corporate/business tone: {corp_dim['overall_sentiment']} ({corp_dim['count']} items); "
+                f"Financially material corporate tone: {corp_dim['overall_sentiment']} ({corp_dim['count']} items); "
+                f"financial news tone: {fin_news_dim['overall_sentiment']} ({fin_news_dim['count']} items); "
                 f"market/analyst tone: {mkt_dim['overall_sentiment']} ({mkt_dim['count']} items). "
-                f"Primary category: {top_evt}.{partial_feed_warn}"
+                f"Overall sentiment aggregates all retained items and is not solely a measure of financial news.{partial_feed_warn}"
             )
 
         generated_at = datetime.now(timezone.utc).isoformat()
@@ -2644,9 +3892,11 @@ class NewsSentimentService:
                 "lookback_days": days_back,
                 "analysis_methodology": {
                     "label": "Automated Financial Sentiment & Corporate Event Analysis",
-                    "training_corpus": "Financial PhraseBank baseline + transparent evidence-level & rhetorical calibration",
-                    "score_formula": "Net Sentiment Score = (Positive Count - Negative Count) / Total Company-Specific Items",
-                    "limitation": "Headline-only feeds limit full-article context; parent-group, peer, and out-of-window articles are excluded from company sentiment totals.",
+                    "sentiment_categories": ["Positive", "Neutral", "Negative"],
+                    "training_corpus": "Financial PhraseBank baseline (Positive, Neutral, Negative) + contextual implication calibration",
+                    "score_formula": "Net Sentiment Score = (Positive Count - Negative Count) / Total Evaluated Items (Positive=+1, Neutral=0, Negative=-1)",
+                    "threshold_rule": f"Positive if Net Score >= +{OVERALL_SENTIMENT_THRESHOLD:.2f}; Negative if Net Score <= -{OVERALL_SENTIMENT_THRESHOLD:.2f}; Neutral if -{OVERALL_SENTIMENT_THRESHOLD:.2f} < Net Score < +{OVERALL_SENTIMENT_THRESHOLD:.2f}.",
+                    "limitation": "Headline-only feeds limit full-article context; parent-group, peer, and out-of-window articles are excluded from company sentiment totals. Source conflicts are reported separately and never override article sentiment.",
                 },
                 "source_diagnostics": fetched["source_diagnostics"],
                 "feed_availability_summary": {
@@ -2664,6 +3914,13 @@ class NewsSentimentService:
                     "peer_or_industry_separated": len(peer_industry_items),
                     "irrelevant_excluded": irrelevant_count,
                     "retained_company_specific": total_items,
+                    "retained_article_count": total_items,
+                    "unique_event_count": unique_event_count,
+                    "unique_underlying_event_count": unique_event_count,
+                    "independent_source_count": independent_source_count,
+                    "official_disclosures_retained": len(official_announcements),
+                    "official_announcement_count": len(official_announcements),
+                    "news_articles_retained": len(news_articles),
                 },
                 "duplicates_removed": filter_stats["duplicates_removed"],
             },
@@ -2671,27 +3928,54 @@ class NewsSentimentService:
                 "overall_sentiment": overall_sentiment,
                 "net_sentiment_score": net_score,
                 "total_items_analyzed": total_items,
+                "retained_article_count": total_items,
+                "unique_event_count": unique_event_count,
+                "unique_underlying_event_count": unique_event_count,
+                "independent_source_count": independent_source_count,
                 "news_count": len(news_articles),
                 "official_announcement_count": len(official_announcements),
+                "evidence_breakdown": evidence_counts,
+                "official_evidence_breakdown": official_evidence_counts,
+                "secondary_news_evidence_breakdown": secondary_news_evidence_counts,
                 "counts": sentiment_counts,
                 "percentages": {
                     "positive": pos_pct,
                     "negative": neg_pct,
                     "neutral": neu_pct,
-                    "mixed": mix_pct,
                 },
                 "corporate_business_sentiment": corp_dim,
+                "financial_news_sentiment": fin_news_dim,
                 "market_investor_sentiment": mkt_dim,
+                "official_announcement_sentiment": official_dim,
+                "threshold_rule": f"Positive >= +{OVERALL_SENTIMENT_THRESHOLD:.2f} | Neutral (-{OVERALL_SENTIMENT_THRESHOLD:.2f} to +{OVERALL_SENTIMENT_THRESHOLD:.2f}) | Negative <= -{OVERALL_SENTIMENT_THRESHOLD:.2f}",
+                "scope_notes": {
+                    "overall_scope": "Aggregates all retained company-specific items (financial news, commentary, official releases, and promotional items) using Net Sentiment = (Positive - Negative) / N; not purely financial news.",
+                    "corporate_scope": "Evaluates financially material corporate and operational developments separately from routine promotional news and external commentary.",
+                    "financial_news_scope": "Covers Secondary Financial News articles excluding analyst/price commentary and official primary releases.",
+                    "market_scope": "Covers external analyst opinions, price targets, and share-price commentary.",
+                    "official_scope": "Covers official Newsroom, Investor Relations, SEC Regulatory, and Stock Exchange items independently.",
+                },
                 "executive_summary": exec_summary,
             },
+            "underlying_events": underlying_events,
             "event_breakdown": {
                 "counts": event_counts,
+                "underlying_event_counts": underlying_event_counts,
+                "financial_relevance_counts": financial_relevance_counts,
+                "source_type_counts": source_type_counts,
+                "reconciliation_note": (
+                    f"{total_items} retained item(s) map to {unique_event_count} unique underlying event(s) across "
+                    f"{independent_source_count} independent source(s). {len(official_announcements)} item(s) originated from official "
+                    f"sources (Newsroom/IR/SEC/Exchange), while {event_counts['Official Disclosures']} item(s) fell under the "
+                    "Official Disclosures event category (others were classified by subject as Product/Operational, Earnings, or Marketing)."
+                ),
                 "earnings_count": event_counts["Earnings Announcements"],
                 "mergers_acquisitions_count": event_counts["Acquisitions and Mergers"],
                 "regulatory_count": event_counts["Regulatory Developments"],
                 "official_disclosures_count": event_counts["Official Disclosures"],
                 "leadership_count": event_counts["Management and Leadership Changes"],
                 "product_business_count": event_counts["Product and Business Developments"],
+                "marketing_promotional_count": event_counts["Marketing and Promotional Announcements"],
                 "analyst_opinions_count": event_counts["Analyst Opinions and Price Targets"],
                 "market_commentary_count": event_counts["Stock-Price Movement and Market Commentary"],
                 "general_news_count": event_counts["General Corporate News"],

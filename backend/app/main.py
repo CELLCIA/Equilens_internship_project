@@ -34,6 +34,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-CSRF-Token", "Authorization", "Accept", "Origin"],
+    expose_headers=["Content-Disposition", "X-Export-Token", "X-Export-Filename"],
 )
 
 app.include_router(auth.router, prefix="/api")

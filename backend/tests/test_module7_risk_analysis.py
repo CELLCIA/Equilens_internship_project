@@ -368,3 +368,121 @@ def test_live_market_volatility_and_drawdown_across_exchanges(ticker, market):
     assert rep["maximum_drawdown"]["status"] == "ready"
     assert rep["maximum_drawdown"]["maximum_drawdown_percent"] <= 0
     assert rep["overall_risk_assessment"]["category"] in {"Low Risk", "Moderate Risk", "High Risk"}
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression Tests for Targeted Risk Report Corrections
+# ---------------------------------------------------------------------------
+def test_analyst_downgrade_excluded_from_sector_business_risks_unless_operational_risk_present():
+    svc = RiskAnalysisService()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Pure analyst downgrade -> excluded from sector_and_business_risks["risks"]
+    pure_downgrade_news = {
+        "meta": {"ticker": "TCS", "sector": "Technology", "retrieved_at": now_iso, "generated_at": now_iso},
+        "sentiment_overview": {"overall_sentiment": "Neutral", "net_sentiment_score": -0.1, "total_items_analyzed": 1},
+        "official_announcements": [],
+        "news_articles": [
+            {
+                "headline": "CLSA downgrades TCS to Reduce on cautious valuation",
+                "description": "Brokerage CLSA trimmed its target multiple on Tata Consultancy Services.",
+                "event_category": "Analyst Opinions and Price Targets",
+                "sentiment": "negative",
+                "source_name": "Economic Times",
+                "published_display": "2026-12-20 10:00 UTC",
+                "source_url": "https://et.example.com/clsa-tcs",
+            }
+        ],
+        "peer_and_industry_news": [],
+        "conflicts_and_uncertainties": {"conflict_count": 0},
+    }
+    res_pure = svc.extract_sector_and_business_risks(pure_downgrade_news, fundamental_report=_healthy_fundamental("TCS"))
+    assert len(res_pure["risks"]) == 0
+    assert len(res_pure["analyst_commentary_notes"]) == 1
+    assert "CLSA downgrades TCS" in res_pure["analyst_commentary_notes"][0]["title"]
+
+    # Commentary mentioning a separate operational risk component (service outage) -> records Business & Operational Risk
+    with_ops_news = {
+        **pure_downgrade_news,
+        "news_articles": [
+            {
+                "headline": "Brokerage cuts target following widespread service outage at data center",
+                "description": "Analysts cited an unscheduled multi-region service outage impacting delivery.",
+                "event_category": "Analyst Opinions and Price Targets",
+                "sentiment": "negative",
+                "source_name": "Mint",
+                "published_display": "2026-12-20 11:00 UTC",
+                "source_url": "https://mint.example.com/outage",
+            }
+        ],
+    }
+    res_ops = svc.extract_sector_and_business_risks(with_ops_news, fundamental_report=_healthy_fundamental("TCS"))
+    assert len(res_ops["risks"]) == 1
+    assert res_ops["risks"][0]["category"] == "Business & Operational Risk"
+
+
+def test_neutral_scenario_cross_agent_alignment_and_sector_pillar_rubric_consistency():
+    svc = RiskAnalysisService()
+    stable_prices = [100.0 * (1.002 ** i) for i in range(30)]
+    pp = {"frame": _make_price_frame(stable_prices), "currency": "USD", "latest_trading_date": datetime.now(timezone.utc).strftime("%Y-%m-%d")}
+
+    tech_mixed = {
+        "meta": {"ticker": "TCS", "currency": "INR", "retrieval_timestamp": datetime.now(timezone.utc).isoformat()},
+        "volatility": {"is_stable": True, "classification": "Relatively Stable", "latest_annualized_volatility": 19.0},
+        "technical_signals": {
+            "overall_trend": "Mixed Signals",
+            "rsi_condition": "Neutral",
+            "bullish_count": 3,
+            "bearish_count": 3,
+            "explanation": "Indicators are divided.",
+        },
+        "forecast": {
+            "status": "ready",
+            "horizon": 5,
+            "forecast_outlook": "Mixed",
+            "expected_direction": "Mixed (+0.35%)",
+        },
+    }
+
+    rep = svc.analyze_stock(
+        ticker="TCS",
+        market="NSE",
+        fundamental_report=_healthy_fundamental("TCS"),
+        technical_report=tech_mixed,
+        news_report=_news_report("Positive", adverse=False, ticker="TCS"),
+        price_payload=pp,
+    )
+
+    # 2. Neutral scenario must NOT assume sideways consolidation when Mixed Signals exist; includes actual trend & forecast
+    neu_text = " ".join(rep["alternative_scenarios"]["neutral_scenario"]["conditions"])
+    assert "sideways consolidation" not in neu_text.lower()
+    assert "Mixed Signals" in neu_text
+    assert "5d forecast" in neu_text
+
+    # 3. Cross-agent alignment clearly separates directional agents (Fundamental, News) from Technical: Mixed across summary, scorecard, and explanation
+    align_comp = [c for c in rep["overall_risk_assessment"]["components"] if "Alignment" in c["pillar"]][0]
+    cf_sec = rep["conflicting_findings"]
+    assert align_comp["rating"] == "Aligned"
+    assert align_comp["earned_points"] == 0.0
+    assert "Risk penalty: 0.0/10.0 pts" in align_comp["detail"]
+    assert "2/2 directional agents (Fundamental, News) agree (Positive); Technical is Mixed (excluded from directional agreement)" in align_comp["detail"]
+    assert "2/2 directional agents (Fundamental, News) agree (Positive); Technical is Mixed (excluded from directional agreement)" in cf_sec["summary"]
+    assert cf_sec["directional_agents_included"] == ["Fundamental: Positive", "News: Positive"]
+    assert cf_sec["non_directional_agents_excluded"] == ["Technical: Mixed"]
+    # Must NEVER group Technical: Mixed inside the parenthetical list of agents sharing a Positive stance
+    assert "Technical: Mixed" not in cf_sec["alignment_explanation"].split("agree on")[0]
+    assert "Technical is classified separately as Mixed" in cf_sec["alignment_explanation"]
+    assert "0.0/10.0" in cf_sec["alignment_explanation"]
+
+    # 4. Sector/business risk aggregation label & score consistently follow <35% Low, 35-64.9% Moderate, >=65% High rubric
+    sec_pos_0 = svc.extract_sector_and_business_risks(_news_report("Positive", adverse=False))
+    assert sec_pos_0["scoring_breakdown"]["earned_points"] == 2.0
+    assert sec_pos_0["risk_level"] == "Low"
+
+    sec_neu_0 = svc.extract_sector_and_business_risks(_news_report("Neutral", adverse=False))
+    assert sec_neu_0["scoring_breakdown"]["earned_points"] == 6.0
+    assert sec_neu_0["risk_level"] == "Moderate"
+
+    sec_neg_0 = svc.extract_sector_and_business_risks(_news_report("Negative", adverse=False))
+    assert sec_neg_0["scoring_breakdown"]["earned_points"] == 11.0
+    assert sec_neg_0["risk_level"] == "High"

@@ -49,7 +49,7 @@ export function FundamentalReportContent({ report }) {
           </div>
         </div>
         <p className="subtle-text">
-          The requested company is not listed in the historical preprocessed dataset, and financial statements could not be compiled from external feeds.
+          Live financial statements could not be retrieved from Yahoo Finance for this company; historical training-dataset fallback is disabled to preserve data integrity.
         </p>
       </div>
     );
@@ -103,11 +103,16 @@ export function FundamentalReportContent({ report }) {
           <div className="header-meta-row">
             <span className="report-badge">
               <Database size={13} />
-              {meta.dataset_source || 'Fundamental Analysis Agent'}
+              {meta.dataset_source || 'Yahoo Finance Live Statements'}
             </span>
+            {meta.latest_period_end_date && (
+              <span className="report-date-tag">
+                Latest Filing Period: <strong>{meta.latest_period_label || meta.latest_financial_year}</strong> ({meta.latest_period_end_date})
+              </span>
+            )}
             <span className="report-date-tag">
               <Clock size={13} />
-              {meta.generated_at ? new Date(meta.generated_at).toLocaleString() : 'Latest'}
+              Retrieved: {meta.retrieved_at || 'Latest'} · Report Generated: {meta.generated_at ? new Date(meta.generated_at).toLocaleString() : 'Latest'}
             </span>
           </div>
 
@@ -225,10 +230,16 @@ export function FundamentalReportContent({ report }) {
               </div>
             )}
 
-            {/* Decision Tree Explanation */}
+            {/* Decision Tree Explanation & Class Probability Note */}
             {ml_financial_health_classification.explanation && (
               <div className="ml-path-explanation">
                 <strong>Decision Tree Path Explanation:</strong> {ml_financial_health_classification.explanation}
+              </div>
+            )}
+            {ml_financial_health_classification.probability_interpretation && (
+              <div className="ml-prototype-note" style={{ marginBottom: 8 }}>
+                <Info size={14} />
+                <span>{ml_financial_health_classification.probability_interpretation}</span>
               </div>
             )}
 
@@ -236,6 +247,9 @@ export function FundamentalReportContent({ report }) {
             <div className="ml-prototype-note">
               <Info size={14} />
               <span>
+                {ml_financial_health_classification.features_source
+                  ? `Inference Inputs: ${ml_financial_health_classification.features_source}${ml_financial_health_classification.period_end_date_used ? ` (FY ending ${ml_financial_health_classification.period_end_date_used})` : ''} (${ml_financial_health_classification.live_features_calculated ? 'all 6 live features calculated' : 'incomplete live features'}). `
+                  : ''}
                 {ml_financial_health_classification.model_version ? `Model: ${ml_financial_health_classification.model_version}. ` : ''}
                 {ml_financial_health_classification.disclaimer || ml_financial_health_classification.label_note}
               </span>
@@ -334,8 +348,8 @@ export function FundamentalReportContent({ report }) {
           {chartSeries.length > 0 && (
             <div className="report-chart-container">
               <div className="chart-header-row">
-                <span className="chart-subtitle">Revenue, Gross Profit & Net Income History ($ Millions USD)</span>
-                <span className="chart-unit-tag">USD Millions</span>
+                <span className="chart-subtitle">Revenue, Gross Profit & Net Income History ({meta.reporting_currency || 'USD'} Millions)</span>
+                <span className="chart-unit-tag">{meta.reporting_currency || 'USD'} Millions</span>
               </div>
               <div style={{ width: '100%', height: 280 }}>
                 <ResponsiveContainer width="100%" height="100%">
@@ -630,7 +644,7 @@ export function FundamentalReportContent({ report }) {
               <thead>
                 <tr>
                   <th>COMPANY</th>
-                  <th className="num-col">REVENUE ($M)</th>
+                  <th className="num-col">REVENUE ({meta.reporting_currency || 'USD'} M)</th>
                   <th className="num-col">NET MARGIN %</th>
                   <th className="num-col">ROE %</th>
                   <th className="num-col">ROA %</th>
@@ -652,8 +666,8 @@ export function FundamentalReportContent({ report }) {
                     <td className="num-col">{p.current_ratio != null ? Number(p.current_ratio).toFixed(2) : '—'}</td>
                   </tr>
                 ))}
-                {/* Benchmarks Row */}
-                {peer_comparison.benchmarks && (
+                {/* Benchmarks Row: shown only when comparable peers exist */}
+                {peer_comparison.status !== 'unavailable' && peer_comparison.benchmarks && (
                   <tr className="benchmarks-row">
                     <td><strong>Category Benchmark (Average)</strong></td>
                     <td className="num-col">{peer_comparison.benchmarks.revenue != null ? Number(peer_comparison.benchmarks.revenue).toLocaleString() : '—'}</td>
@@ -761,57 +775,101 @@ export function FundamentalReportContent({ report }) {
                 </div>
               </div>
 
-              {/* Scope 2: Dataset-Level Repository Quality */}
-              <div className="audit-scope-card dataset-scope">
-                <div className="scope-card-header">
-                  <div className="scope-card-title">
-                    <Database size={16} className="text-cyan" />
-                    <h4>Dataset-Level Repository Quality</h4>
+              {/* Scope 2: Live Source & Training Isolation OR Legacy Dataset Repository Quality */}
+              {data_quality_audit.dataset_level?.is_dataset_company === false ? (
+                <div className="audit-scope-card dataset-scope">
+                  <div className="scope-card-header">
+                    <div className="scope-card-title">
+                      <Database size={16} className="text-cyan" />
+                      <h4>Live Provider Provenance &amp; Isolation</h4>
+                    </div>
+                    <span className="quality-badge high">
+                      {data_quality_audit.dataset_level?.quality_rating || 'Live Provider Feed'}
+                    </span>
                   </div>
-                  <span className="quality-badge high">
-                    {data_quality_audit.dataset_level?.quality_rating || 'High Dataset Integrity'}
-                  </span>
+
+                  <div className="audit-scope-metrics">
+                    <div className="scope-metric-pill">
+                      <span className="sm-label">Provider Source</span>
+                      <strong className="sm-val">{meta.financial_data_provider || 'Yahoo Finance'}</strong>
+                    </div>
+                    <div className="scope-metric-pill">
+                      <span className="sm-label">Statement Coverage</span>
+                      <strong className="sm-val">{meta.historical_statement_coverage || `${data_quality_audit.dataset_level?.total_records || 0} Periods`}</strong>
+                    </div>
+                    <div className="scope-metric-pill">
+                      <span className="sm-label">Latest Filing Period</span>
+                      <strong className="sm-val">{meta.latest_period_end_date || meta.latest_period_label || '—'}</strong>
+                    </div>
+                    <div className="scope-metric-pill">
+                      <span className="sm-label">Live ML Features</span>
+                      <strong className={`sm-val ${meta.ml_live_features_calculated ? 'text-green' : 'text-amber'}`}>
+                        {meta.ml_live_features_calculated ? '6 / 6 Ready' : 'Incomplete'}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <p className="scope-summary-text">
+                    {data_quality_audit.dataset_level?.summary}
+                  </p>
+
+                  <div className="dataset-isolation-box">
+                    <Info size={14} className="text-cyan" />
+                    <span>{data_quality_audit.dataset_level?.isolation_note}</span>
+                  </div>
                 </div>
+              ) : (
+                <div className="audit-scope-card dataset-scope">
+                  <div className="scope-card-header">
+                    <div className="scope-card-title">
+                      <Database size={16} className="text-cyan" />
+                      <h4>Dataset-Level Repository Quality</h4>
+                    </div>
+                    <span className="quality-badge high">
+                      {data_quality_audit.dataset_level?.quality_rating || 'High Dataset Integrity'}
+                    </span>
+                  </div>
 
-                <div className="audit-scope-metrics">
-                  <div className="scope-metric-pill">
-                    <span className="sm-label">Repository Companies</span>
-                    <strong className="sm-val">{data_quality_audit.dataset_level?.total_companies || 12}</strong>
+                  <div className="audit-scope-metrics">
+                    <div className="scope-metric-pill">
+                      <span className="sm-label">Repository Companies</span>
+                      <strong className="sm-val">{data_quality_audit.dataset_level?.total_companies || 12}</strong>
+                    </div>
+                    <div className="scope-metric-pill">
+                      <span className="sm-label">Total Observations</span>
+                      <strong className="sm-val">{data_quality_audit.dataset_level?.total_records || 161} Rows</strong>
+                    </div>
+                    <div className="scope-metric-pill">
+                      <span className="sm-label">Completeness</span>
+                      <strong className="sm-val text-green">{data_quality_audit.dataset_level?.completeness_percent || 99.97}%</strong>
+                    </div>
+                    <div className="scope-metric-pill">
+                      <span className="sm-label">Dataset Missing Cells</span>
+                      <strong className="sm-val text-amber">{data_quality_audit.dataset_level?.missing_values_count || 1} Cell</strong>
+                    </div>
                   </div>
-                  <div className="scope-metric-pill">
-                    <span className="sm-label">Total Observations</span>
-                    <strong className="sm-val">{data_quality_audit.dataset_level?.total_records || 161} Rows</strong>
+
+                  <p className="scope-summary-text">
+                    {data_quality_audit.dataset_level?.summary || 'Benchmark preprocessed repository covering 12 companies across 2009–2023 with 99.97% completeness (1 missing cell in pre-spinoff PYPL 2014).'}
+                  </p>
+
+                  <div className="dataset-isolation-box">
+                    <Info size={14} className="text-cyan" />
+                    <span>{data_quality_audit.dataset_level?.isolation_note || "Dataset-level observations do not impact or alter this company's isolated company-level audit."}</span>
                   </div>
-                  <div className="scope-metric-pill">
-                    <span className="sm-label">Completeness</span>
-                    <strong className="sm-val text-green">{data_quality_audit.dataset_level?.completeness_percent || 99.97}%</strong>
-                  </div>
-                  <div className="scope-metric-pill">
-                    <span className="sm-label">Dataset Missing Cells</span>
-                    <strong className="sm-val text-amber">{data_quality_audit.dataset_level?.missing_values_count || 1} Cell</strong>
-                  </div>
+
+                  {data_quality_audit.dataset_level?.missing_values_details?.length > 0 && (
+                    <div className="dataset-notes-wrap">
+                      <span className="scope-findings-heading">Dataset Universe Observation</span>
+                      <ul className="audit-subnotes-list">
+                        {data_quality_audit.dataset_level.missing_values_details.map((m, i) => (
+                          <li key={i}>{m.note || `${m.company} (${m.year}): '${m.field}' is unrecorded (pre-spinoff).`}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
-
-                <p className="scope-summary-text">
-                  {data_quality_audit.dataset_level?.summary || 'Benchmark preprocessed repository covering 12 companies across 2009–2023 with 99.97% completeness (1 missing cell in pre-spinoff PYPL 2014).'}
-                </p>
-
-                <div className="dataset-isolation-box">
-                  <Info size={14} className="text-cyan" />
-                  <span>{data_quality_audit.dataset_level?.isolation_note || "Dataset-level observations do not impact or alter this company's isolated company-level audit."}</span>
-                </div>
-
-                {data_quality_audit.dataset_level?.missing_values_details?.length > 0 && (
-                  <div className="dataset-notes-wrap">
-                    <span className="scope-findings-heading">Dataset Universe Observation</span>
-                    <ul className="audit-subnotes-list">
-                      {data_quality_audit.dataset_level.missing_values_details.map((m, i) => (
-                        <li key={i}>{m.note || `${m.company} (${m.year}): '${m.field}' is unrecorded (pre-spinoff).`}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
+              )}
             </div>
 
             {data_quality_audit.notes?.length > 0 && (

@@ -1285,7 +1285,10 @@ def test_nse_updates_announcements_preserve_distinct_subject_filings():
             "item_type": "official_announcement",
         },
     ]
-    deduped, dedup_stats = svc.deduplicate_items(items)
+    deduped, dedup_stats = svc.deduplicate_items(
+        items,
+        reference_now=datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc),
+    )
     assert len(deduped) == 2
     assert dedup_stats["duplicates_removed"] == 0
 
@@ -1346,8 +1349,8 @@ def test_event_classification_and_sentiment_calibration_edge_cases():
     assert q_dollar["confidence"] <= 0.72
     assert s_suit["sentiment"] == "negative"
     assert s_outage["sentiment"] == "negative"
-    assert s_mixed["sentiment"] == "mixed"
-    assert s_overvalued["sentiment"] in {"negative", "mixed"}
+    assert s_mixed["sentiment"] == "neutral"
+    assert s_overvalued["sentiment"] == "negative"
 
 
 def test_corroboration_requires_valid_url_and_no_false_positive_conflicts():
@@ -1382,7 +1385,10 @@ def test_corroboration_requires_valid_url_and_no_false_positive_conflicts():
             "item_type": "news",
         },
     ]
-    deduped, _ = svc.deduplicate_items(items_for_dedup)
+    deduped, _ = svc.deduplicate_items(
+        items_for_dedup,
+        reference_now=datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc),
+    )
     assert len(deduped) == 1
     corr_urls = [c["source_url"] for c in deduped[0].get("corroborating_articles", [])]
     assert "https://www.bloomberg.com/news/apple-m5-macbook" in corr_urls
@@ -1511,3 +1517,1184 @@ def test_feed_availability_distinguishes_zero_results_vs_failed_and_dual_sentime
     assert "Google News RSS" in feed_sum["zero_result_sources"]
     assert "corporate_business_sentiment" in report["sentiment_overview"]
     assert "market_investor_sentiment" in report["sentiment_overview"]
+
+
+def test_regression_aapl_false_positive_silvant_investor_letter_rejected():
+    svc = NewsSentimentService()
+    identity = {
+        "ticker": "AAPL",
+        "provider_symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "market": "NASDAQ",
+        "exchange": "NMS",
+        "sector": "Technology",
+        "is_indian": False,
+    }
+    aliases = svc._build_company_aliases(identity)
+    silvant_item = {
+        "headline": "Apple (AAPL): iPhone, Wearables, and Mac Sales Beat Expectations Ahead of Major Launch Cycle",
+        "description": (
+            "Silvant Capital Management released its quarterly investor letter reviewing fund performance "
+            "and top contributors in our portfolio, noting Apple Inc. (AAPL) among holdings."
+        ),
+        "source_name": "Insider Monkey",
+        "source_url": "https://insidermonkey.example.com/silvant-letter-aapl",
+        "item_type": "news",
+    }
+    rel = svc.classify_company_relevance(silvant_item, identity, aliases=aliases)
+    assert rel["relevance"] == "irrelevant"
+
+
+def test_regression_event_classification_analyst_vs_supply_deal_and_dual_sentiment():
+    svc = NewsSentimentService()
+    fixed_now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    dt1 = fixed_now - timedelta(hours=6)
+    dt2 = fixed_now - timedelta(hours=12)
+    dt3 = fixed_now - timedelta(days=1)
+
+    with (
+        patch.object(
+            svc,
+            "resolve_company_identity",
+            return_value={
+                "ticker": "AAPL",
+                "provider_symbol": "AAPL",
+                "company_name": "Apple Inc.",
+                "market": "NASDAQ",
+                "exchange": "NMS",
+                "sector": "Technology",
+                "is_indian": False,
+            },
+        ),
+        patch.object(
+            svc,
+            "fetch_company_news_and_announcements",
+            return_value={
+                "retrieved_at": fixed_now.isoformat(),
+                "raw_items": [
+                    {
+                        "headline": "Why Apple Remains Matt Maley's Favorite Big Tech Stock",
+                        "description": "Portfolio strategist Matt Maley discussed his preferred mega-cap technology allocation.",
+                        "source_name": "CNBC",
+                        "source_url": "https://cnbc.example.com/maley-apple",
+                        "published_dt": dt1,
+                        "item_type": "news",
+                        "origin_feed": "Yahoo Finance Search",
+                    },
+                    {
+                        "headline": "Is Apple Fully Valued As AI Devices and Services Lift Sentiment?",
+                        "description": "Market commentators debated valuation multiples following recent optimism.",
+                        "source_name": "MarketWatch",
+                        "source_url": "https://mw.example.com/apple-valued",
+                        "published_dt": dt2,
+                        "item_type": "news",
+                        "origin_feed": "Yahoo Finance Search",
+                    },
+                    {
+                        "headline": "Micron Stock Jumps on $8.5 Billion Apple Supply Deal",
+                        "description": "Apple Inc. entered an $8.5 billion multi-year American-made memory supply agreement with Micron Technology.",
+                        "source_name": "Barron's",
+                        "source_url": "https://barrons.example.com/micron-apple-deal",
+                        "published_dt": dt3,
+                        "item_type": "news",
+                        "origin_feed": "Yahoo Finance Search",
+                    },
+                ],
+                "source_diagnostics": [
+                    {
+                        "source": "Yahoo Finance Search",
+                        "category": "financial_news",
+                        "status": "success_with_results",
+                        "raw_retrieved_count": 3,
+                        "retained_count": 0,
+                        "message": "Fetched 3 items",
+                    }
+                ],
+            },
+        ),
+    ):
+        report = svc.analyze_stock("AAPL", market="NASDAQ", days_back=30, use_cache=False, reference_now=fixed_now)
+
+    by_head = {a["headline"]: a for a in report["news_articles"]}
+    assert by_head["Why Apple Remains Matt Maley's Favorite Big Tech Stock"]["event_category"] == "Analyst Opinions and Price Targets"
+    assert by_head["Is Apple Fully Valued As AI Devices and Services Lift Sentiment?"]["event_category"] == "Analyst Opinions and Price Targets"
+    assert by_head["Micron Stock Jumps on $8.5 Billion Apple Supply Deal"]["event_category"] == "Product and Business Developments"
+
+    corp_dim = report["sentiment_overview"]["corporate_business_sentiment"]
+    mkt_dim = report["sentiment_overview"]["market_investor_sentiment"]
+    assert corp_dim["count"] == 1
+    assert mkt_dim["count"] == 2
+    assert by_head["Is Apple Fully Valued As AI Devices and Services Lift Sentiment?"]["sentiment"] == "neutral"
+
+
+def test_scalable_newsroom_rss_discovery_and_press_release_classification():
+    svc = NewsSentimentService()
+    retrieved_at = "2026-12-20T12:00:00+00:00"
+    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Apple Newsroom</title>
+        <item>
+          <title>Micron and Apple expand partnership with American-made memory</title>
+          <link>https://www.apple.com/newsroom/2026/12/micron-and-apple-expand-partnership-with-american-made-memory/</link>
+          <pubDate>Wed, 16 Dec 2026 14:00:00 GMT</pubDate>
+          <description>Apple Inc. and Micron confirmed approximately $8.5 billion in direct financial commitments for U.S. memory manufacturing.</description>
+        </item>
+      </channel>
+    </rss>"""
+
+    generic_rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>ExampleCorp Newsroom</title>
+        <item>
+          <title>ExampleCorp Announces Annual Shareholder Dividend</title>
+          <link>https://www.examplecorp.com/newsroom/dividend-2026</link>
+          <pubDate>Thu, 17 Dec 2026 10:00:00 GMT</pubDate>
+          <description>ExampleCorp declared a quarterly cash dividend for shareholders.</description>
+        </item>
+      </channel>
+    </rss>"""
+
+    def _mock_get(url, headers=None, timeout=5):
+        if "apple.com/newsroom/rss-feed.rss" in url:
+            return SimpleNamespace(
+                status_code=200,
+                headers={"Content-Type": "application/rss+xml"},
+                content=rss_xml,
+            )
+        if "examplecorp.com/newsroom/rss-feed.rss" in url:
+            return SimpleNamespace(
+                status_code=200,
+                headers={"Content-Type": "application/rss+xml"},
+                content=generic_rss,
+            )
+        return SimpleNamespace(
+            status_code=404,
+            headers={"Content-Type": "text/html"},
+            content=b"",
+        )
+
+    with patch("app.services.news_sentiment.requests.get", side_effect=_mock_get):
+        aapl_items, aapl_diag = svc._fetch_company_newsroom_announcements(
+            {
+                "ticker": "AAPL",
+                "company_name": "Apple Inc.",
+                "website": "https://www.apple.com",
+                "ir_website": "https://investor.apple.com",
+                "is_indian": False,
+            },
+            days_back=30,
+            retrieved_at=retrieved_at,
+        )
+        ex_items, ex_diag = svc._fetch_company_newsroom_announcements(
+            {
+                "ticker": "EXMP",
+                "company_name": "ExampleCorp Inc.",
+                "website": "https://www.examplecorp.com",
+                "ir_website": "",
+                "is_indian": False,
+            },
+            days_back=30,
+            retrieved_at=retrieved_at,
+        )
+
+    assert aapl_diag["status"] == "success_with_results"
+    assert len(aapl_items) == 1
+    assert aapl_items[0]["disclosure_origin"] == "company_press_release"
+    assert aapl_items[0]["source_url"].rstrip("/") == "https://www.apple.com/newsroom/2026/12/micron-and-apple-expand-partnership-with-american-made-memory"
+
+    evt_aapl = svc.classify_corporate_event(
+        aapl_items[0]["headline"],
+        aapl_items[0]["description"],
+        aapl_items[0]["filing_type"],
+        aapl_items[0]["item_type"],
+        disclosure_origin=aapl_items[0]["disclosure_origin"],
+    )
+    assert evt_aapl["event_category"] != "Regulatory Developments"
+    assert evt_aapl["event_category"] == "Product and Business Developments"
+
+    assert ex_diag["status"] == "success_with_results"
+    assert len(ex_items) == 1
+    evt_ex = svc.classify_corporate_event(
+        ex_items[0]["headline"],
+        ex_items[0]["description"],
+        ex_items[0]["filing_type"],
+        ex_items[0]["item_type"],
+        disclosure_origin=ex_items[0]["disclosure_origin"],
+    )
+    assert evt_ex["event_category"] == "Official Disclosures"
+    assert "Regulatory" not in evt_ex["event_subtype"]
+
+
+def test_monetary_conflict_normalization_and_headline_only_uncertainty():
+    svc = NewsSentimentService()
+    dt = datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc)
+    aapl_aliases = svc._build_company_aliases({
+        "ticker": "AAPL",
+        "provider_symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "market": "NASDAQ",
+        "is_indian": False,
+    })
+
+    equivalent_items = [
+        {
+            "headline": "Apple Confirms $8.5 Billion Micron Memory Supply Deal",
+            "description": "Apple Inc. disclosed an $8.5 Billion partnership commitment for memory supply.",
+            "source_name": "Apple Official Newsroom",
+            "source_url": "https://www.apple.com/newsroom/2026/12/micron",
+            "published_dt": dt,
+            "event_category": "Product and Business Developments",
+            "item_type": "official_announcement",
+            "headline_only": False,
+            "evidence_level": "official_announcement",
+        },
+        {
+            "headline": "Apple Signs $8.5 billion Memory Deal With Micron",
+            "description": "Secondary reporting notes a $8,500M commitment under the Apple supply agreement.",
+            "source_name": "Reuters",
+            "source_url": "https://reuters.example.com/apple-micron",
+            "published_dt": dt,
+            "event_category": "Product and Business Developments",
+            "item_type": "news",
+            "headline_only": False,
+            "evidence_level": "snippet",
+        },
+    ]
+    no_conflict = svc.detect_conflicts_and_uncertainties(equivalent_items, [], aliases=aapl_aliases)
+    assert no_conflict["conflict_count"] == 0
+
+    divergent_items = [
+        {
+            "headline": "Apple Confirms $8.5 Billion Micron Memory Supply Deal",
+            "description": "Apple Inc. disclosed an $8.5 billion direct commitment for U.S. memory supply.",
+            "source_name": "Apple Official Newsroom",
+            "source_url": "https://www.apple.com/newsroom/2026/12/micron",
+            "published_dt": dt,
+            "event_category": "Product and Business Developments",
+            "item_type": "official_announcement",
+            "headline_only": False,
+            "evidence_level": "official_announcement",
+        },
+        {
+            "headline": "Apple Signs $9.5 Billion Micron Memory Supply Deal",
+            "description": "Competing report states Apple committed $9.5 billion for the same memory supply partnership.",
+            "source_name": "Financial News Wire",
+            "source_url": "https://wire.example.com/apple-micron",
+            "published_dt": dt,
+            "event_category": "Product and Business Developments",
+            "item_type": "news",
+            "headline_only": False,
+            "evidence_level": "snippet",
+        },
+    ]
+    real_conflict = svc.detect_conflicts_and_uncertainties(divergent_items, [], aliases=aapl_aliases)
+    assert real_conflict["conflict_count"] == 1
+
+    hl_only_pair = [
+        {**divergent_items[0], "description": "", "headline_only": True, "evidence_level": "headline_only", "item_type": "news"},
+        {**divergent_items[1], "description": "", "headline_only": True, "evidence_level": "headline_only", "item_type": "news"},
+    ]
+    hl_result = svc.detect_conflicts_and_uncertainties(hl_only_pair, [], aliases=aapl_aliases)
+    assert hl_result["conflict_count"] == 0
+    assert any(u.get("uncertainty_type") == "Insufficient Evidence to Determine a Conflict" for u in hl_result["uncertainties"])
+
+
+def test_syndicated_copies_evidence_levels_sentiment_math_and_diagnostics_reconcile():
+    svc = NewsSentimentService()
+    fixed_now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    dt = fixed_now - timedelta(days=1)
+    long_body = (
+        "Apple Inc. today announced an expanded multi-year U.S. semiconductor supply partnership across domestic manufacturing plants. "
+        "The company detailed phased equipment installation schedules and quality assurance milestones with domestic engineering teams. "
+        "Executives confirmed capital allocations spanning 2027 through 2030 alongside multi-site workforce training programs across three states. "
+        "Supply chain auditors noted that multi-year memory sourcing helps stabilize bill-of-materials visibility while expanding onshore capacity "
+        "and creating specialized technical positions across partner fabrication facilities over the coming fiscal quarters. "
+        "Additional logistics agreements cover wafer testing, packaging verification, and long-term supplier reliability standards under the contract framework. "
+        "Company executives stated that regional distribution centers and automated assembly lines will ramp commercial throughput throughout next year."
+    )
+    assert len(long_body) >= 850
+
+    raw_items = [
+        {
+            "headline": "Apple Form 8-K Debt Financing Disclosure",
+            "description": "Apple Inc. issued $7.5 billion in senior notes due 2028 to 2036.",
+            "source_name": "SEC EDGAR",
+            "source_url": "https://www.sec.gov/Archives/edgar/data/320193/8k.htm",
+            "published_dt": dt,
+            "item_type": "official_announcement",
+            "disclosure_origin": "regulatory_filing",
+            "filing_type": "8-K",
+            "origin_feed": "SEC EDGAR Filings",
+        },
+        {
+            "headline": "Apple Expands Domestic Memory Supply Partnership",
+            "description": "Official Apple Newsroom press release detailing $8.5 billion domestic supply commitment.",
+            "source_name": "Apple Official Newsroom",
+            "source_url": "https://www.apple.com/newsroom/2026/12/memory",
+            "published_dt": dt - timedelta(hours=1),
+            "item_type": "official_announcement",
+            "disclosure_origin": "company_press_release",
+            "filing_type": "Official Press Release",
+            "origin_feed": "Company Newsroom / Official IR",
+        },
+        {
+            "headline": "Apple Onshore Chip Program Moves Into Production",
+            "description": long_body,
+            "source_name": "Reuters",
+            "source_url": "https://reuters.example.com/apple-onshore",
+            "published_dt": dt - timedelta(hours=2),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+        {
+            "headline": "Apple Onshore Chip Program Moves Into Production",
+            "description": long_body,
+            "source_name": "Syndicated Mirror",
+            "source_url": "https://mirror.example.com/apple-onshore",
+            "published_dt": dt - timedelta(hours=2),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+        {
+            "headline": "Apple Faces App Store Regulatory Review in Europe",
+            "description": "Regulators requested compliance details regarding third-party payment links.",
+            "source_name": "Bloomberg",
+            "source_url": "https://bloomberg.example.com/apple-eu-review",
+            "published_dt": dt - timedelta(hours=3),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+        {
+            "headline": "Apple Stock Outlook After Holiday Quarter",
+            "description": "",
+            "source_name": "Motley Fool",
+            "source_url": "https://fool.example.com/apple-holiday",
+            "published_dt": dt - timedelta(hours=4),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+    ]
+
+    with (
+        patch.object(
+            svc,
+            "resolve_company_identity",
+            return_value={
+                "ticker": "AAPL",
+                "provider_symbol": "AAPL",
+                "company_name": "Apple Inc.",
+                "market": "NASDAQ",
+                "exchange": "NMS",
+                "sector": "Technology",
+                "is_indian": False,
+            },
+        ),
+        patch.object(
+            svc,
+            "fetch_company_news_and_announcements",
+            return_value={
+                "retrieved_at": fixed_now.isoformat(),
+                "raw_items": raw_items,
+                "source_diagnostics": [
+                    {"source": "SEC EDGAR Filings", "category": "official_announcement", "status": "success_with_results", "raw_retrieved_count": 1, "retained_count": 0, "message": "Fetched"},
+                    {"source": "Company Newsroom / Official IR", "category": "official_announcement", "status": "success_with_results", "raw_retrieved_count": 1, "retained_count": 0, "message": "Fetched"},
+                    {"source": "Yahoo Finance Search", "category": "financial_news", "status": "success_with_results", "raw_retrieved_count": 4, "retained_count": 0, "message": "Fetched"},
+                    {"source": "MarketWatch RSS", "category": "financial_news", "status": "unavailable", "raw_retrieved_count": 0, "retained_count": 0, "message": "Feed blocked"},
+                ],
+            },
+        ),
+    ):
+        report = svc.analyze_stock("AAPL", market="NASDAQ", days_back=30, use_cache=False, reference_now=fixed_now)
+
+    so = report["sentiment_overview"]
+    ev = so["evidence_breakdown"]
+    assert ev["official_regulatory_filing"] == 1
+    assert ev["official_announcement"] == 1
+    assert ev["full_article"] == 1
+    assert ev["snippet"] == 1
+    assert ev["headline_only"] == 1
+    assert sum(ev.values()) == so["total_items_analyzed"] == 5
+
+    cnt = so["counts"]
+    assert sum(cnt.values()) == so["total_items_analyzed"]
+    assert so["net_sentiment_score"] == round((cnt["positive"] - cnt["negative"]) / so["total_items_analyzed"], 4)
+    assert abs(sum(so["percentages"].values()) - 100.0) <= 0.3
+
+    reuters_art = [a for a in report["news_articles"] if a["source_name"] == "Reuters"][0]
+    assert "Syndicated Mirror" not in reuters_art["corroborating_sources"]
+    assert report["meta"]["duplicates_removed"] == 1
+
+    for d in report["meta"]["source_diagnostics"]:
+        total_accounted = (
+            d["retained_count"]
+            + d["peer_or_industry_count"]
+            + d["irrelevant_count"]
+            + d["duplicates_removed_count"]
+            + d["excluded_outside_window_count"]
+            + d["excluded_undated_count"]
+            + d["excluded_future_dated_count"]
+        )
+        assert total_accounted == d["raw_retrieved_count"], f"Diagnostic mismatch for {d['source']}"
+
+    assert report["meta"]["feed_availability_summary"]["is_partial_coverage"] is True
+    assert "MarketWatch RSS" in report["meta"]["feed_availability_summary"]["failed_or_unavailable_sources"]
+
+
+def test_three_category_sentiment_classification_rules_and_dominance():
+    svc = news_sentiment_service
+
+    # 1. Clearly positive
+    r_pos = svc.predict_sentiment(
+        "Apple Beats Q4 Revenue Estimates With Record Profit and Margin Expansion",
+        evidence_level="snippet",
+        headline="Apple Beats Q4 Revenue Estimates With Record Profit and Margin Expansion",
+    )
+    assert r_pos["sentiment"] == "positive"
+
+    # 2. Clearly negative
+    r_neg = svc.predict_sentiment(
+        "Apple Faces Antitrust Probe and Service Outage Causing Margin Crunch",
+        evidence_level="snippet",
+        headline="Apple Faces Antitrust Probe and Service Outage Causing Margin Crunch",
+    )
+    assert r_neg["sentiment"] == "negative"
+
+    # 3. Purely factual reporting -> Neutral
+    r_fact = svc.predict_sentiment(
+        "Apple Schedules Quarterly Investor Conference Call for January 30 in Cupertino",
+        evidence_level="snippet",
+        headline="Apple Schedules Quarterly Investor Conference Call for January 30",
+    )
+    assert r_fact["sentiment"] == "neutral"
+
+    # 4. Balanced positive + negative where neither dominates -> Neutral
+    r_bal = svc.predict_sentiment(
+        "Apple Beats Q4 Revenue Estimates But Rising Memory Costs Threaten Margins",
+        evidence_level="snippet",
+        headline="Apple Beats Q4 Revenue Estimates But Rising Memory Costs Threaten Margins",
+    )
+    assert r_bal["sentiment"] == "neutral"
+
+    # 5a. Positive + negative words where positive clearly dominates -> Positive
+    r_dom_pos = svc.predict_sentiment(
+        "Apple Beats Estimates With Record Profit, Record Revenue, and Margin Expansion Despite Minor Penalty",
+        evidence_level="full_article",
+        headline="Apple Beats Estimates With Record Profit, Record Revenue, and Margin Expansion Despite Minor Penalty",
+    )
+    assert r_dom_pos["sentiment"] == "positive"
+
+    # 5b. Positive + negative words where negative clearly dominates -> Negative
+    r_dom_neg = svc.predict_sentiment(
+        "Antitrust Probe, Lawsuits, and Margin Crunch Hit Apple Despite Earlier Deal Win",
+        evidence_level="full_article",
+        headline="Antitrust Probe, Lawsuits, and Margin Crunch Hit Apple Despite Earlier Deal Win",
+    )
+    assert r_dom_neg["sentiment"] == "negative"
+
+
+def test_three_category_aggregation_conflicts_separation_empty_and_legacy_normalization(
+    db_session, isolated_users, make_client
+):
+    from app.models import ResearchAgentExecution, ResearchTask
+    from app.services.news_sentiment import normalize_news_report_sentiment
+
+    svc = NewsSentimentService()
+    fixed_now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    dt = fixed_now - timedelta(days=1)
+
+    # 6 & 7 & 8. Conflicting sources stay separate from sentiment; 3-category aggregation + percentages + net score
+    raw_items = [
+        {
+            "headline": "Apple Beats Q4 Revenue Estimates With Record Services Profit",
+            "description": "Apple Inc. reported record quarterly revenue and margin expansion.",
+            "source_name": "Apple Official Newsroom",
+            "source_url": "https://www.apple.com/newsroom/2026/12/q4-results",
+            "published_dt": dt,
+            "item_type": "official_announcement",
+            "disclosure_origin": "company_press_release",
+            "filing_type": "Official Press Release",
+            "origin_feed": "Company Newsroom / Official IR",
+        },
+        {
+            "headline": "Apple Signs $8.5 Billion Micron Memory Supply Deal",
+            "description": "Apple Inc. disclosed an $8.5 billion supply deal with Micron Technology for U.S. memory.",
+            "source_name": "Reuters",
+            "source_url": "https://reuters.example.com/apple-micron-85",
+            "published_dt": dt - timedelta(hours=1),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+        {
+            "headline": "Report Claims Apple Committed $9.5 Billion for Micron Supply Deal",
+            "description": "Secondary outlet cited a $9.5 billion figure for the same Apple Micron supply deal.",
+            "source_name": "Market Wire",
+            "source_url": "https://wire.example.com/apple-micron-95",
+            "published_dt": dt - timedelta(hours=2),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+        {
+            "headline": "Apple Faces Antitrust Probe and Service Outage in Key Region",
+            "description": "Regulators opened a formal antitrust probe alongside a regional cloud service outage.",
+            "source_name": "Bloomberg",
+            "source_url": "https://bloomberg.example.com/apple-probe",
+            "published_dt": dt - timedelta(hours=3),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+    ]
+
+    with (
+        patch.object(
+            svc,
+            "resolve_company_identity",
+            return_value={
+                "ticker": "AAPL",
+                "provider_symbol": "AAPL",
+                "company_name": "Apple Inc.",
+                "market": "NASDAQ",
+                "exchange": "NMS",
+                "sector": "Technology",
+                "is_indian": False,
+            },
+        ),
+        patch.object(
+            svc,
+            "fetch_company_news_and_announcements",
+            return_value={
+                "retrieved_at": fixed_now.isoformat(),
+                "raw_items": raw_items,
+                "source_diagnostics": [
+                    {"source": "Company Newsroom / Official IR", "category": "official_announcement", "status": "success_with_results", "raw_retrieved_count": 1, "retained_count": 0, "message": "Fetched"},
+                    {"source": "Yahoo Finance Search", "category": "financial_news", "status": "success_with_results", "raw_retrieved_count": 3, "retained_count": 0, "message": "Fetched"},
+                ],
+            },
+        ),
+    ):
+        report = svc.analyze_stock("AAPL", market="NASDAQ", days_back=30, use_cache=False, reference_now=fixed_now)
+
+    ov = report["sentiment_overview"]
+    assert set(ov["counts"].keys()) == {"positive", "negative", "neutral"}
+    assert set(ov["percentages"].keys()) == {"positive", "negative", "neutral"}
+    assert ov["overall_sentiment"] in {"Positive", "Negative", "Neutral"}
+    assert "official_announcement_sentiment" in ov
+    assert "Mixed" not in str(report["sentiment_overview"])
+    assert "mixed" not in [x.get("sentiment") for x in (report["news_articles"] + report["official_announcements"])]
+    assert report["conflicts_and_uncertainties"]["conflict_count"] == 1
+    assert abs(sum(ov["percentages"].values()) - 100.0) <= 0.3
+
+    # 9. Empty article collection safe handling
+    with (
+        patch.object(
+            svc,
+            "resolve_company_identity",
+            return_value={
+                "ticker": "KO",
+                "provider_symbol": "KO",
+                "company_name": "The Coca-Cola Company",
+                "market": "NYSE",
+                "exchange": "NYQ",
+                "sector": "Consumer Defensive",
+                "is_indian": False,
+            },
+        ),
+        patch.object(
+            svc,
+            "fetch_company_news_and_announcements",
+            return_value={"retrieved_at": fixed_now.isoformat(), "raw_items": [], "source_diagnostics": []},
+        ),
+    ):
+        empty_rep = svc.analyze_stock("KO", market="NYSE", days_back=30, use_cache=False, reference_now=fixed_now)
+    assert empty_rep["sentiment_overview"]["net_sentiment_score"] == 0.0
+    assert empty_rep["sentiment_overview"]["counts"] == {"positive": 0, "negative": 0, "neutral": 0}
+    assert empty_rep["sentiment_overview"]["overall_sentiment"] == "No Recent Company-Specific Coverage"
+
+    # 10 & 11. Legacy stored report containing Mixed/Slightly labels normalized cleanly on helper + API response
+    legacy_report = {
+        "meta": {"ticker": "AAPL", "company_name": "Apple Inc.", "lookback_days": 30},
+        "sentiment_overview": {
+            "overall_sentiment": "Mixed",
+            "net_sentiment_score": 0.0,
+            "total_items_analyzed": 3,
+            "counts": {"positive": 1, "negative": 0, "neutral": 1, "mixed": 1},
+            "percentages": {"positive": 33.3, "negative": 0.0, "neutral": 33.3, "mixed": 33.4},
+            "executive_summary": "Mixed media sentiment. Distribution: 33.3% positive, 33.3% neutral, 33.4% mixed, 0.0% negative.",
+        },
+        "official_announcements": [
+            {
+                "headline": "Apple Form 8-K",
+                "sentiment": "slightly positive",
+                "event_category": "Official Disclosures",
+                "is_material_corporate_event": True,
+                "signal_strength": "Mixed / Moderate",
+            }
+        ],
+        "news_articles": [
+            {
+                "headline": "Apple Q4 Beats Estimates But Margins Face Pressure",
+                "sentiment": "mixed",
+                "event_category": "Earnings Announcements",
+                "is_material_corporate_event": True,
+                "signal_strength": "Mixed / Moderate",
+            },
+            {
+                "headline": "Apple Schedules Investor Day",
+                "sentiment": "neutral",
+                "event_category": "General Corporate News",
+                "is_material_corporate_event": False,
+            },
+        ],
+        "event_summaries": [
+            {"event_title": "Apple Q4", "sentiment": "mixed", "event_category": "Earnings Announcements"}
+        ],
+        "conflicts_and_uncertainties": {"conflicts": [], "uncertainties": [], "conflict_count": 0},
+    }
+    normalized = normalize_news_report_sentiment(legacy_report)
+    assert normalized["sentiment_overview"]["counts"] == {"positive": 1, "negative": 0, "neutral": 2}
+    assert set(normalized["sentiment_overview"]["percentages"].keys()) == {"positive", "negative", "neutral"}
+    assert normalized["sentiment_overview"]["overall_sentiment"] == "Positive"  # (1 - 0)/3 = +0.3333 >= 0.12
+    assert "mixed" not in str(normalized["sentiment_overview"]).lower()
+    assert normalized["news_articles"][0]["sentiment"] == "neutral"
+    assert normalized["official_announcements"][0]["sentiment"] == "positive"
+
+    user_a, _ = isolated_users
+    task = ResearchTask(
+        user_id=user_a.id,
+        company_name="Apple Inc.",
+        ticker="AAPL",
+        market="NASDAQ",
+        analysis_period="1 Year",
+        status="completed",
+    )
+    db_session.add(task)
+    db_session.flush()
+    db_session.add(
+        ResearchAgentExecution(
+            task_id=task.id,
+            user_id=user_a.id,
+            agent_type="news",
+            status="completed",
+            report_content=legacy_report,
+            summary="Legacy report",
+        )
+    )
+    db_session.commit()
+
+    client = make_client(user_a)
+    api_resp = client.get(f"/api/research/{task.id}/report/news")
+    assert api_resp.status_code == 200
+    body = api_resp.json()
+    assert set(body["sentiment_overview"]["counts"].keys()) == {"positive", "negative", "neutral"}
+    assert "mixed" not in str(body["sentiment_overview"]).lower()
+    assert body["sentiment_overview"]["overall_sentiment"] == "Positive"
+    assert all(
+        it["sentiment"] in {"positive", "negative", "neutral"}
+        for it in (body["news_articles"] + body["official_announcements"] + body["event_summaries"])
+    )
+
+
+def test_source_type_distinctions_newsroom_ir_sec_and_exchange_generic():
+    from app.services.news_sentiment import determine_source_type, determine_source_verification
+
+    svc = NewsSentimentService()
+
+    # 1. Company newsroom press release is NOT a regulatory or exchange filing
+    nr_item = {
+        "headline": "Micron and Apple expand partnership with American-made memory",
+        "description": "Apple Inc. announced expanded U.S. memory collaboration totaling $8.5 billion with Micron. " * 3,
+        "source_name": "Apple Official Newsroom",
+        "source_url": "https://www.apple.com/newsroom/2026/12/micron-and-apple",
+        "item_type": "official_announcement",
+        "disclosure_origin": "company_press_release",
+        "origin_feed": "Company Newsroom / Official IR",
+        "has_extracted_body": True,
+    }
+    assert determine_source_type(nr_item) == "Company Newsroom / Press Release"
+    assert determine_source_verification("Company Newsroom / Press Release") == "Verified Official Primary Source"
+    rel_nr = svc.classify_company_relevance(nr_item, {"ticker": "AAPL", "company_name": "Apple Inc."})
+    assert "regulatory" not in rel_nr["reason"].lower()
+    assert "exchange" not in rel_nr["reason"].lower()
+
+    # 2. SEC filing -> SEC Regulatory Filing
+    sec_item = {
+        "headline": "SEC Form 8-K: Debt Financing",
+        "description": "Filed pursuant to Securities Exchange Act.",
+        "source_name": "SEC EDGAR (8-K)",
+        "source_url": "https://www.sec.gov/Archives/edgar/data/320193/8k.htm",
+        "item_type": "official_announcement",
+        "disclosure_origin": "regulatory_filing",
+        "origin_feed": "SEC EDGAR Filings",
+    }
+    assert determine_source_type(sec_item) == "SEC Regulatory Filing"
+    assert determine_source_verification("SEC Regulatory Filing") == "Verified SEC Regulatory Filing"
+
+    # 3. Stock exchange filing (Indian equity e.g. INFY / RELIANCE / TCS) -> Stock Exchange Filing
+    exch_item = {
+        "headline": "Reliance Industries Intimation of Acquisition Completion",
+        "description": "Disclosure under Regulation 30 submitted to NSE India.",
+        "source_name": "NSE India Official",
+        "source_url": "https://www.nseindia.com/corporate/RELIANCE_reg30.pdf",
+        "item_type": "official_announcement",
+        "disclosure_origin": "exchange_filing",
+        "origin_feed": "NSE Corporate Announcements",
+    }
+    assert determine_source_type(exch_item) == "Stock Exchange Filing"
+    assert determine_source_verification("Stock Exchange Filing") == "Verified Exchange Statutory Filing"
+
+    # 4. Investor Relations announcement distinguished from general Newsroom release (generic across tickers like KO/INFY)
+    retrieved_at = "2026-12-20T12:00:00+00:00"
+    ir_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>IR</title><item>
+      <title>Coca-Cola Company Releases Q4 Investor Presentation</title>
+      <link>https://investors.coca-colacompany.com/news-releases/q4-ir</link>
+      <pubDate>Thu, 17 Dec 2026 12:00:00 GMT</pubDate>
+      <description>The Coca-Cola Company published investor presentation slides and annual dividend schedule for institutional shareholders across global territories.</description>
+    </item></channel></rss>"""
+
+    def _mock_ir_get(url, headers=None, timeout=5):
+        if "investors.coca-colacompany.com/rss" in url:
+            return SimpleNamespace(status_code=200, headers={"Content-Type": "application/rss+xml"}, content=ir_xml, text="")
+        return SimpleNamespace(status_code=404, headers={"Content-Type": "text/html"}, content=b"", text="")
+
+    with patch("app.services.news_sentiment.requests.get", side_effect=_mock_ir_get):
+        ir_items, ir_diag = svc._fetch_company_newsroom_announcements(
+            {
+                "ticker": "KO",
+                "company_name": "The Coca-Cola Company",
+                "website": "https://www.coca-colacompany.com",
+                "ir_website": "https://investors.coca-colacompany.com",
+                "is_indian": False,
+            },
+            days_back=30,
+            retrieved_at=retrieved_at,
+        )
+    assert ir_diag["status"] == "success_with_results"
+    assert ir_items[0]["disclosure_origin"] == "investor_relations"
+    assert determine_source_type(ir_items[0]) == "Investor Relations Announcement"
+
+
+def test_cross_source_event_grouping_financial_relevance_and_evidence_completeness():
+    svc = NewsSentimentService()
+    fixed_now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    dt = fixed_now - timedelta(days=1)
+
+    # 8. Financial relevance categories tested directly (zero Apple hardcoding, also tested on RELIANCE/INFY)
+    c_micron = svc.classify_corporate_event(
+        "Micron and Apple expand partnership with American-made memory",
+        "Apple and Micron entered an $8.5 billion memory supply agreement.",
+        "Official Press Release",
+        "official_announcement",
+        disclosure_origin="company_press_release",
+    )
+    c_houston = svc.classify_corporate_event(
+        "Apple Expands Mac mini Final Assembly Operations in Houston",
+        "Final assembly facility begins domestic manufacturing scale-up.",
+        "Official Press Release",
+        "official_announcement",
+        disclosure_origin="company_press_release",
+    )
+    c_siri = svc.classify_corporate_event(
+        "Apple Rolls Out Siri AI Update Across Supported Devices",
+        "New conversational capabilities arrive in upcoming software update.",
+        "Official Press Release",
+        "official_announcement",
+        disclosure_origin="company_press_release",
+    )
+    c_mls = svc.classify_corporate_event(
+        "Watch MLS Cup Championship Live With Apple TV+ Season Pass",
+        "Promotional streaming coverage highlighted ahead of weekend match.",
+        "Official Press Release",
+        "official_announcement",
+        disclosure_origin="company_press_release",
+    )
+    c_awards = svc.classify_corporate_event(
+        "Apple Announces 2026 App Store Awards Winners",
+        "Annual developer recognition honors top applications worldwide.",
+        "Official Press Release",
+        "official_announcement",
+        disclosure_origin="company_press_release",
+    )
+
+    assert c_micron["event_subtype"] == "Contract / Partnership / Strategic Development"
+    assert c_micron["financial_relevance_category"] == "Material Corporate Developments"
+    assert c_micron["is_material_corporate_event"] is True
+
+    assert c_houston["event_subtype"] == "Operational Development"
+    assert c_houston["financial_relevance_category"] == "Operational Developments"
+    assert c_houston["is_material_corporate_event"] is True
+
+    assert c_siri["event_subtype"] == "Product and Service Development"
+    assert c_siri["financial_relevance_category"] == "Product and Service Developments"
+    assert c_siri["is_material_corporate_event"] is False
+
+    assert c_mls["event_category"] == "Marketing and Promotional Announcements"
+    assert c_mls["financial_relevance_category"] == "Marketing and Promotional Announcements"
+    assert c_mls["is_material_corporate_event"] is False
+
+    assert c_awards["event_category"] == "General Corporate News"
+    assert c_awards["financial_relevance_category"] == "General Company News"
+    assert c_awards["is_material_corporate_event"] is False
+
+    # 5, 6, 7, 9, 10, 11. End-to-end report pipeline checks:
+    full_press_body = (
+        "Apple Inc. and Micron Technology today confirmed an expanded multi-year American-made semiconductor memory partnership "
+        "representing approximately $8.5 billion in direct U.S. manufacturing commitments to support domestic silicon supply chains. "
+        "Under the strategic supply agreement, Micron will scale domestic memory wafer production across designated U.S. fabrication plants "
+        "with phased deliveries beginning next fiscal year."
+    )
+    raw_items = [
+        {
+            "headline": "Micron and Apple expand partnership with American-made memory",
+            "description": full_press_body,
+            "source_name": "Apple Official Newsroom",
+            "source_url": "https://www.apple.com/newsroom/2026/12/micron-and-apple-expand-partnership-with-american-made-memory",
+            "published_dt": dt,
+            "item_type": "official_announcement",
+            "disclosure_origin": "company_press_release",
+            "filing_type": "Official Press Release",
+            "has_extracted_body": True,
+            "origin_feed": "Company Newsroom / Official IR",
+        },
+        {
+            "headline": "Micron Stock Jumps on $8.5 Billion Apple Supply Deal",
+            "description": "Apple Inc. and Micron confirmed an $8.5 billion U.S. memory supply deal for upcoming devices.",
+            "source_name": "Barron's",
+            "source_url": "https://barrons.example.com/micron-apple-deal",
+            "published_dt": dt - timedelta(hours=3),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+        {
+            "headline": "SEC Form 8-K: Debt Financing Disclosure",
+            "description": "Apple Inc. issued $7.5 billion in senior notes due 2028 to 2036.",
+            "source_name": "SEC EDGAR (8-K)",
+            "source_url": "https://www.sec.gov/Archives/edgar/data/320193/8k.htm",
+            "published_dt": dt - timedelta(days=1),
+            "item_type": "official_announcement",
+            "disclosure_origin": "regulatory_filing",
+            "filing_type": "8-K",
+            "has_extracted_body": True,
+            "origin_feed": "SEC EDGAR Filings",
+        },
+        {
+            "headline": "Watch MLS Cup Championship Live With Apple TV+ Season Pass",
+            "description": "Promotional weekend streaming showcase for fans worldwide.",
+            "source_name": "Apple Official Newsroom",
+            "source_url": "https://www.apple.com/newsroom/2026/12/mls-cup",
+            "published_dt": dt - timedelta(days=1),
+            "item_type": "official_announcement",
+            "disclosure_origin": "company_press_release",
+            "filing_type": "Official Press Release",
+            "has_extracted_body": True,
+            "origin_feed": "Company Newsroom / Official IR",
+        },
+        {
+            "headline": "Apple Unveils New Acquisition Talks With Software Startup",
+            "description": "",
+            "source_name": "Financial News Daily",
+            "source_url": "https://fnd.example.com/apple-startup-talks",
+            "published_dt": dt - timedelta(days=2),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+    ]
+
+    with (
+        patch.object(
+            svc,
+            "resolve_company_identity",
+            return_value={
+                "ticker": "AAPL",
+                "provider_symbol": "AAPL",
+                "company_name": "Apple Inc.",
+                "market": "NASDAQ",
+                "exchange": "NMS",
+                "sector": "Technology",
+                "is_indian": False,
+            },
+        ),
+        patch.object(
+            svc,
+            "fetch_company_news_and_announcements",
+            return_value={
+                "retrieved_at": fixed_now.isoformat(),
+                "raw_items": raw_items,
+                "source_diagnostics": [
+                    {"source": "Company Newsroom / Official IR", "category": "official_announcement", "status": "success_with_results", "raw_retrieved_count": 2, "retained_count": 0, "message": "Fetched"},
+                    {"source": "SEC EDGAR Filings", "category": "official_announcement", "status": "success_with_results", "raw_retrieved_count": 1, "retained_count": 0, "message": "Fetched"},
+                    {"source": "Yahoo Finance Search", "category": "financial_news", "status": "success_with_results", "raw_retrieved_count": 2, "retained_count": 0, "message": "Fetched"},
+                ],
+            },
+        ),
+    ):
+        report = svc.analyze_stock("AAPL", market="NASDAQ", days_back=30, use_cache=False, reference_now=fixed_now)
+
+    so = report["sentiment_overview"]
+    eb = report["event_breakdown"]
+
+    # 5 & 6. Cross-source grouping: 5 retained articles -> 4 unique underlying events (Micron PR + Barron's grouped)
+    assert so["retained_article_count"] == so["total_items_analyzed"] == 5
+    assert so["unique_underlying_event_count"] == so["unique_event_count"] == 4
+    assert so["unique_underlying_event_count"] < so["retained_article_count"]
+    assert so["official_announcement_count"] == 3
+    assert so["independent_source_count"] == 4  # Apple Official Newsroom, Barron's, SEC EDGAR (8-K), Financial News Daily
+
+    micron_clusters = [u for u in report["underlying_events"] if "Micron" in (u.get("event_title") or "")]
+    assert len(micron_clusters) == 1
+    assert micron_clusters[0]["retained_article_count"] == 2
+    assert micron_clusters[0]["independent_source_count"] == 2
+
+    # 7. Event breakdown totals reconcile with retained articles AND unique events + official disclosure diff explained
+    assert sum(eb["counts"].values()) == so["retained_article_count"] == 5
+    assert sum(eb["underlying_event_counts"].values()) == so["unique_underlying_event_count"] == 4
+    assert eb["official_disclosures_count"] == 1  # Only SEC 8-K, while official_announcement_count is 3
+    assert "3 item(s) originated from official sources" in eb["reconciliation_note"]
+
+    # 8. Promotional MLS Cup item is excluded from corporate_business_sentiment (material items only)
+    assert so["corporate_business_sentiment"]["count"] == 4  # Micron (2) + 8-K (1) + Acquisition talks (1), excludes MLS Cup promo
+    assert eb["marketing_promotional_count"] == 1
+    assert "financial_news_sentiment" in so
+    assert so["financial_news_sentiment"]["count"] == 2
+
+    # 9. Headline-only item (even in Acquisitions) produces constrained summary with NO invented deal values
+    hl_summaries = [s for s in report["event_summaries"] if s["evidence_level"] == "headline_only"]
+    assert len(hl_summaries) == 1
+    assert "Insufficient evidence" in hl_summaries[0]["supported_implications"]
+    assert "Figures explicitly reported" not in hl_summaries[0]["disclosed_financials"]
+
+    # 10. Official Newsroom item with full body is NOT headline_only, and verification != regulatory filing
+    nr_retained = [a for a in report["official_announcements"] if a["source_type"] == "Company Newsroom / Press Release"][0]
+    assert nr_retained["headline_only"] is False
+    assert nr_retained["source_verification"] == "Verified Official Primary Source"
+    assert nr_retained["evidence_completeness"] == "Complete Primary-Source Text"
+
+    # 11. Strictly 3 sentiment categories across entire report
+    assert set(so["counts"].keys()) == {"positive", "negative", "neutral"}
+    assert so["overall_sentiment"] in {"Positive", "Negative", "Neutral"}
+    assert "mixed" not in str(so).lower()
+
+
+def test_tcs_clsa_downgrade_sentiment_negative_without_extrapolation():
+    svc = news_sentiment_service
+
+    clsa_hl = "CLSA downgrades TCS to Reduce, flags demand moderation"
+    pred = svc.predict_sentiment(
+        clsa_hl,
+        evidence_level="headline_only",
+        headline=clsa_hl,
+    )
+    evt = svc.classify_corporate_event(clsa_hl, "", item_type="news")
+    assert pred["sentiment"] == "negative"
+    assert evt["event_category"] == "Analyst Opinions and Price Targets"
+    assert "downgrade" in pred["sentiment_evidence"].lower()
+
+    # Speculative question must stay neutral rather than misclassifying as negative downgrade
+    q_pred = svc.predict_sentiment(
+        "Could CLSA Downgrade TCS Stock Before Q4?",
+        evidence_level="headline_only",
+        headline="Could CLSA Downgrade TCS Stock Before Q4?",
+    )
+    assert q_pred["sentiment"] == "neutral"
+
+
+def test_tcs_exchange_classification_and_separated_evidence_reconciliation():
+    from app.services.news_sentiment import classify_exchange_submission_kind
+
+    svc = NewsSentimentService()
+    fixed_now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    dt = fixed_now - timedelta(days=1)
+
+    assert classify_exchange_submission_kind(
+        "Updates",
+        "Updates: Press Release - Tata Consultancy Services Launches Sovereignty Cloud",
+        "Tata Consultancy Services Limited has informed the Exchange regarding a Press Release.",
+    ) == "Company Press Release (Exchange-Submitted)"
+    assert classify_exchange_submission_kind(
+        "Updates",
+        "Allotment of Equity Shares under ESOP 2015",
+        "Routine allotment of shares under employee stock option scheme.",
+    ) == "Routine Exchange Announcement"
+    assert classify_exchange_submission_kind(
+        "Acquisition",
+        "Intimation under Regulation 30 of SEBI (LODR) - Board Approves Strategic Acquisition",
+        "Disclosure pursuant to Regulation 30 regarding acquisition of subsidiary.",
+    ) == "Statutory / Regulatory Filing"
+
+    raw_items = [
+        {
+            "headline": "Intimation under Regulation 30 - Board Approves Strategic Acquisition",
+            "description": "Tata Consultancy Services Limited has informed the Exchange pursuant to Regulation 30 of SEBI LODR Regulations regarding board approval of an acquisition.",
+            "source_name": "NSE India Official",
+            "source_url": "https://nsearchives.nseindia.com/corporate/TCS_reg30.pdf",
+            "published_dt": dt,
+            "item_type": "official_announcement",
+            "disclosure_origin": "exchange_filing",
+            "exchange_disclosure_kind": "Statutory / Regulatory Filing",
+            "filing_type": "Acquisition",
+            "has_extracted_body": False,
+            "origin_feed": "NSE Corporate Announcements",
+        },
+        {
+            "headline": "Press Release - Tata Consultancy Services Expands Sovereign Cloud Delivery",
+            "description": "Tata Consultancy Services Limited has informed the Exchange regarding a Press Release titled Sovereign Cloud Delivery Expansion for European financial institutions.",
+            "source_name": "NSE India Official",
+            "source_url": "https://nsearchives.nseindia.com/corporate/TCS_pr.pdf",
+            "published_dt": dt - timedelta(hours=2),
+            "item_type": "official_announcement",
+            "disclosure_origin": "exchange_filing",
+            "exchange_disclosure_kind": "Company Press Release (Exchange-Submitted)",
+            "filing_type": "Press Release",
+            "has_extracted_body": False,
+            "origin_feed": "NSE Corporate Announcements",
+        },
+        {
+            "headline": "Schedule of Analyst / Institutional Investor Meet Under SEBI Regulations",
+            "description": "Tata Consultancy Services Limited has informed the Exchange regarding the upcoming schedule of analyst and institutional investor meetings in Mumbai.",
+            "source_name": "NSE India Official",
+            "source_url": "https://nsearchives.nseindia.com/corporate/TCS_meet.pdf",
+            "published_dt": dt - timedelta(hours=4),
+            "item_type": "official_announcement",
+            "disclosure_origin": "exchange_filing",
+            "exchange_disclosure_kind": "Routine Exchange Announcement",
+            "filing_type": "Updates",
+            "has_extracted_body": False,
+            "origin_feed": "NSE Corporate Announcements",
+        },
+        {
+            "headline": "CLSA downgrades TCS to Reduce on slower IT client budgets",
+            "description": "Brokerage CLSA revised its rating on Tata Consultancy Services to Reduce citing cautious enterprise spending.",
+            "source_name": "Economic Times",
+            "source_url": "https://et.example.com/clsa-tcs-reduce",
+            "published_dt": dt - timedelta(hours=5),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+        {
+            "headline": "Tata Consultancy Services Wins Multi-Year Banking Transformation Contract",
+            "description": "",
+            "source_name": "Mint",
+            "source_url": "https://mint.example.com/tcs-banking",
+            "published_dt": dt - timedelta(hours=6),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+    ]
+
+    with (
+        patch.object(
+            svc,
+            "resolve_company_identity",
+            return_value={
+                "ticker": "TCS",
+                "provider_symbol": "TCS.NS",
+                "company_name": "Tata Consultancy Services Limited",
+                "market": "NSE",
+                "exchange": "NSI",
+                "sector": "Information Technology",
+                "website": "https://www.tcs.com",
+                "ir_website": None,
+                "is_indian": True,
+            },
+        ),
+        patch.object(
+            svc,
+            "fetch_company_news_and_announcements",
+            return_value={
+                "retrieved_at": fixed_now.isoformat(),
+                "raw_items": raw_items,
+                "source_diagnostics": [
+                    {"source": "BSE/NSE Exchange Filings", "category": "official_announcement", "status": "success_with_results", "raw_retrieved_count": 3, "retained_count": 0, "message": "Retrieved 3 NSE filings"},
+                    {"source": "Yahoo Finance Search", "category": "financial_news", "status": "success_with_results", "raw_retrieved_count": 2, "retained_count": 0, "message": "Retrieved 2 news items"},
+                ],
+            },
+        ),
+    ):
+        report = svc.analyze_stock("TCS", market="NSE", days_back=30, use_cache=False, reference_now=fixed_now)
+
+    off = report["official_announcements"]
+    assert len(off) == 3
+    kinds = {a["exchange_disclosure_kind"] for a in off}
+    assert kinds == {
+        "Statutory / Regulatory Filing",
+        "Company Press Release (Exchange-Submitted)",
+        "Routine Exchange Announcement",
+    }
+    # Attachment was never fetched, so none may claim Complete Filing / Release Text
+    assert all("Complete" not in (a.get("evidence_completeness") or "") for a in off)
+    assert all("Attachment Not Retrieved" in (a.get("evidence_completeness") or "") for a in off)
+    assert len({a["source_verification"] for a in off}) == 3
+
+    so = report["sentiment_overview"]
+    assert so["official_evidence_breakdown"] == {
+        "complete_text": 0,
+        "summary_or_metadata_only": 3,
+        "headline_only": 0,
+        "total": 3,
+    }
+    assert so["secondary_news_evidence_breakdown"] == {
+        "full_article": 0,
+        "snippet": 1,
+        "headline_only": 1,
+        "total": 2,
+    }
+    assert so["official_evidence_breakdown"]["total"] + so["secondary_news_evidence_breakdown"]["total"] == so["retained_article_count"] == 5
+    assert sum(so["evidence_breakdown"].values()) == so["retained_article_count"] == 5
+
+
+def test_tcs_newsroom_site_search_admits_verified_domain_and_rejects_third_party_news():
+    from app.services.news_sentiment import determine_source_type
+
+    svc = NewsSentimentService()
+    retrieved_at = "2026-12-20T12:00:00+00:00"
+    google_site_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>site:tcs.com</title>
+      <item>
+        <title>Tata Consultancy Services Launches Enterprise AI Platform - tcs.com</title>
+        <link>https://news.google.com/rss/articles/CBMiWWh0dHBzOi8vd3d3LnRjcy5jb20vd2hhdC13ZS1kby9jbG91ZC9haQ?oc=5</link>
+        <pubDate>Thu, 17 Dec 2026 10:00:00 GMT</pubDate>
+        <source url="https://www.tcs.com">tcs.com</source>
+        <description>Tata Consultancy Services announced its Enterprise AI Platform for global banking clients.</description>
+      </item>
+      <item>
+        <title>TCS Announces Deal in IT Sector - Economic Times</title>
+        <link>https://news.google.com/rss/articles/CBMiOTHER</link>
+        <pubDate>Thu, 17 Dec 2026 09:00:00 GMT</pubDate>
+        <source url="https://economictimes.indiatimes.com">Economic Times</source>
+        <description>TCS announced a cloud contract according to market reports.</description>
+      </item>
+    </channel></rss>"""
+
+    def _mock_get(url, headers=None, timeout=5):
+        if "news.google.com/rss/search" in url and "site%3Atcs.com" in url:
+            return SimpleNamespace(status_code=200, headers={"Content-Type": "application/rss+xml"}, content=google_site_xml, text="")
+        return SimpleNamespace(status_code=404, headers={"Content-Type": "text/html"}, content=b"", text="")
+
+    with patch("app.services.news_sentiment.requests.get", side_effect=_mock_get):
+        nr_items, nr_diag = svc._fetch_company_newsroom_announcements(
+            {
+                "ticker": "TCS",
+                "company_name": "Tata Consultancy Services Limited",
+                "website": "https://www.tcs.com",
+                "ir_website": None,
+                "is_indian": True,
+            },
+            days_back=30,
+            retrieved_at=retrieved_at,
+        )
+
+    assert nr_diag["status"] == "success_with_results"
+    assert len(nr_items) == 1
+    assert nr_items[0]["headline"] == "Tata Consultancy Services Launches Enterprise AI Platform"
+    assert determine_source_type(nr_items[0], official_domain="tcs.com") == "Company Newsroom / Press Release"
+
+    # Third-party article merely mentioning TCS must stay Secondary Financial News
+    third_party = {
+        "headline": "TCS wins multi-year European banking contract",
+        "source_name": "Economic Times",
+        "source_url": "https://news.google.com/rss/articles/XYZ",
+        "publisher_url": "https://economictimes.indiatimes.com",
+        "item_type": "news",
+    }
+    assert determine_source_type(third_party, official_domain="tcs.com") == "Secondary Financial News"

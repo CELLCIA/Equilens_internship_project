@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
+  CheckCircle2,
   Clock3,
+  Download,
   FileSpreadsheet,
   LoaderCircle,
   Newspaper,
@@ -15,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import api from '../services/api';
+import ResearchReportModal from '../components/ResearchReportModal';
 import StartResearchModal from '../components/StartResearchModal';
 
 const fmt = (date) => {
@@ -84,6 +87,9 @@ export default function History() {
   const [pickResults, setPickResults] = useState([]);
   const [searchingStock, setSearchingStock] = useState(false);
   const [researchTarget, setResearchTarget] = useState(null);
+  const [reportModalTarget, setReportModalTarget] = useState(null);
+  const [reportValidationNotice, setReportValidationNotice] = useState(null);
+  const [validatingReportId, setValidatingReportId] = useState('');
 
   const location = useLocation();
   const navigate = useNavigate();
@@ -320,6 +326,125 @@ export default function History() {
     );
   };
 
+  const getLocalIncompleteAnalyses = (item) => {
+    const checks = [
+      { key: 'fundamental', label: 'Fundamental Analysis', st: item.fundamental_status, avail: item.fundamental_report_available },
+      { key: 'technical', label: 'Technical Analysis', st: item.technical_status, avail: item.technical_report_available },
+      { key: 'news', label: 'News & Sentiment', st: item.news_status, avail: item.news_report_available },
+      { key: 'risk', label: 'Risk Assessment', st: item.risk_status, avail: item.risk_report_available },
+    ];
+    const labelMap = {
+      not_requested: 'Not Started',
+      pending: 'Pending',
+      running: 'Running',
+      in_progress: 'Running',
+      processing: 'Running',
+      failed: 'Failed',
+      cancelled: 'Cancelled',
+      unavailable: 'Unavailable',
+    };
+    return checks
+      .filter((c) => c.st !== 'completed' || !c.avail)
+      .map((c) => ({
+        agent: c.key,
+        label: c.label,
+        status: labelMap[normalizeAgentStatusKey(c.st)] || (c.avail ? c.st : 'Incomplete Output'),
+      }));
+  };
+
+  const handleOpenReportModal = async (item) => {
+    setError('');
+    setReportValidationNotice(null);
+    const localIncomplete = getLocalIncompleteAnalyses(item);
+    if (localIncomplete.length > 0) {
+      setReportValidationNotice({
+        company: `${item.company_name} (${item.ticker})`,
+        title: 'Complete all analyses first',
+        message: 'Please run and successfully complete all four analyses — Fundamental, Technical, News & Sentiment, and Risk Assessment — before generating your research report.',
+        incomplete: localIncomplete,
+      });
+      return;
+    }
+
+    setValidatingReportId(item.id);
+    try {
+      const { data } = await api.get(`/research/${item.id}/report-export/status`);
+      if (data?.report_ready) {
+        setReportModalTarget({
+          ...item,
+          report_download_count: data.download_count ?? item.report_download_count,
+          last_report_downloaded_at: data.last_downloaded_at ?? item.last_report_downloaded_at,
+          last_report_findings: data.last_selected_findings ?? item.last_report_findings,
+          last_report_format: data.last_export_format ?? item.last_report_format,
+        });
+      } else {
+        setReportValidationNotice({
+          company: `${item.company_name} (${item.ticker})`,
+          title: 'Complete all analyses first',
+          message: 'Please run and successfully complete all four analyses — Fundamental, Technical, News & Sentiment, and Risk Assessment — before generating your research report.',
+          incomplete: Array.isArray(data?.incomplete_analyses) ? data.incomplete_analyses : [],
+        });
+      }
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setReportValidationNotice({
+        company: `${item.company_name} (${item.ticker})`,
+        title: detail?.title || 'Complete all analyses first',
+        message:
+          detail?.message ||
+          (typeof detail === 'string'
+            ? detail
+            : 'Please run and successfully complete all four analyses — Fundamental, Technical, News & Sentiment, and Risk Assessment — before generating your research report.'),
+        incomplete: Array.isArray(detail?.incomplete_analyses) ? detail.incomplete_analyses : [],
+      });
+    } finally {
+      setValidatingReportId('');
+    }
+  };
+
+  const renderResearchReportColumn = (item) => {
+    const downloadCount = Number(item.report_download_count || 0);
+    const isDownloaded = downloadCount > 0;
+    const isChecking = validatingReportId === item.id;
+    return (
+      <div className="agent-status-cell">
+        <button
+          type="button"
+          className="table-action"
+          disabled={isChecking}
+          onClick={() => handleOpenReportModal(item)}
+          title={
+            isDownloaded
+              ? `Downloaded ${downloadCount} time${downloadCount === 1 ? '' : 's'} — click to confirm generating another version`
+              : 'Choose report findings and download research report'
+          }
+        >
+          {isChecking ? (
+            <>
+              <LoaderCircle className="spin" size={12} /> Checking…
+            </>
+          ) : isDownloaded ? (
+            <>
+              <CheckCircle2 size={12} /> Downloaded
+            </>
+          ) : (
+            <>
+              <Download size={12} /> Download Report
+            </>
+          )}
+        </button>
+        {isDownloaded && (
+          <span
+            className="agent-cell-muted report-dl-meta"
+            title={`Downloads: ${downloadCount} · Last confirmed: ${fmt(item.last_report_downloaded_at)}`}
+          >
+            {downloadCount}× · {fmt(item.last_report_downloaded_at)}
+          </span>
+        )}
+      </div>
+    );
+  };
+
   const filtered = items.filter((item) => {
     const normOverall = normalizeOverallStatusKey(item.status);
     const matchesStatus = filter === 'all' || normOverall === filter;
@@ -400,6 +525,70 @@ export default function History() {
 
       {error && <div className="alert error">{error}</div>}
 
+      {reportValidationNotice && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onClick={() => setReportValidationNotice(null)}
+        >
+          <div
+            className="report-modal module8-report-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="m8-incomplete-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="modal-close"
+              onClick={() => setReportValidationNotice(null)}
+              aria-label="Close"
+            >
+              <X size={20} />
+            </button>
+
+            <div className="eyebrow">MODULE 8 · REPORT PREREQUISITES</div>
+            <h2 id="m8-incomplete-title" style={{ margin: '6px 0 6px' }}>
+              {reportValidationNotice.title}
+            </h2>
+            {reportValidationNotice.company && (
+              <p className="muted-caption" style={{ marginBottom: 12 }}>
+                Session: <strong>{reportValidationNotice.company}</strong>
+              </p>
+            )}
+
+            <div className="alert error" style={{ marginBottom: 14 }}>
+              <p style={{ margin: 0, lineHeight: 1.5 }}>{reportValidationNotice.message}</p>
+            </div>
+
+            {reportValidationNotice.incomplete?.length > 0 && (
+              <div style={{ marginBottom: 16 }}>
+                <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>
+                  Incomplete analyses ({reportValidationNotice.incomplete.length}):
+                </div>
+                <ul style={{ margin: 0, paddingLeft: 18, display: 'grid', gap: 6, fontSize: 13.5 }}>
+                  {reportValidationNotice.incomplete.map((x) => (
+                    <li key={x.agent || x.label}>
+                      <strong>{x.label || x.agent}</strong>: {x.status || 'Incomplete'}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="sr-modal-footer">
+              <button
+                type="button"
+                className="primary-btn compact"
+                onClick={() => setReportValidationNotice(null)}
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <section className="surface-card table-card">
         <div className="table-toolbar">
           <div className="search-input-wrap table-search">
@@ -439,6 +628,7 @@ export default function History() {
                   <th>TECHNICAL</th>
                   <th>NEWS &amp; SENTIMENT</th>
                   <th>RISK ANALYSIS</th>
+                  <th>RESEARCH REPORT</th>
                 </tr>
               </thead>
               <tbody>
@@ -492,6 +682,7 @@ export default function History() {
                       <td>{renderAgentColumn(item, 'technical', overallNorm)}</td>
                       <td>{renderAgentColumn(item, 'news', overallNorm)}</td>
                       <td>{renderAgentColumn(item, 'risk', overallNorm)}</td>
+                      <td>{renderResearchReportColumn(item)}</td>
                     </tr>
                   );
                 })}
@@ -510,6 +701,32 @@ export default function History() {
             setShowPickStock(false);
             const dest = agents.length === 1 ? `/research/${task.id}/${agents[0]}` : `/research/${task.id}`;
             navigate(dest, { state: { from: '/history' } });
+          }}
+        />
+      )}
+
+      {reportModalTarget && (
+        <ResearchReportModal
+          session={reportModalTarget}
+          onClose={() => setReportModalTarget(null)}
+          onDownloadConfirmed={(updatedStatus) => {
+            if (!updatedStatus?.task_id) {
+              fetchHistory();
+              return;
+            }
+            setItems((prev) =>
+              prev.map((row) =>
+                row.id === updatedStatus.task_id
+                  ? {
+                      ...row,
+                      report_download_count: updatedStatus.download_count,
+                      last_report_downloaded_at: updatedStatus.last_downloaded_at,
+                      last_report_findings: updatedStatus.last_selected_findings,
+                      last_report_format: updatedStatus.last_export_format,
+                    }
+                  : row,
+              ),
+            );
           }}
         />
       )}

@@ -15,15 +15,38 @@ import {
   TrendingUp,
 } from 'lucide-react';
 
+function normalizeSentimentLabel(rawSentiment) {
+  const s = String(rawSentiment || 'neutral').trim().toLowerCase();
+  if (s === 'positive' || s === 'slightly positive') return 'positive';
+  if (s === 'negative' || s === 'slightly negative') return 'negative';
+  return 'neutral';
+}
+
+function classifyScoreToLabel(counts, total, emptyLabel = 'Neutral') {
+  if (!total) return { label: emptyLabel, netScore: 0 };
+  const net = Number((((counts.positive || 0) - (counts.negative || 0)) / total).toFixed(4));
+  let label = 'Neutral';
+  if (net >= 0.12) label = 'Positive';
+  else if (net <= -0.12) label = 'Negative';
+  return { label, netScore: net };
+}
+
+function normalizeOverallDisplayLabel(rawLabel) {
+  const s = String(rawLabel || '').trim().toLowerCase();
+  if (!s) return 'Neutral';
+  if (s === 'no coverage' || s === 'no recent company-specific coverage') return rawLabel;
+  if (s === 'positive' || s === 'slightly positive') return 'Positive';
+  if (s === 'negative' || s === 'slightly negative') return 'Negative';
+  return 'Neutral';
+}
+
 function SentimentPill({ sentiment, signalStrength }) {
-  const norm = (sentiment || 'neutral').toLowerCase();
+  const norm = normalizeSentimentLabel(sentiment);
   const cls =
     norm === 'positive'
       ? 'news-sent-pill pos'
       : norm === 'negative'
       ? 'news-sent-pill neg'
-      : norm === 'mixed'
-      ? 'news-sent-pill mix'
       : 'news-sent-pill neu';
   const Icon = norm === 'positive' ? TrendingUp : norm === 'negative' ? TrendingDown : Minus;
 
@@ -62,7 +85,7 @@ export function NewsReportContent({ report }) {
     () =>
       allCompanyItems.filter((item) => {
         if (eventFilter !== 'all' && item.event_category !== eventFilter) return false;
-        if (sentimentFilter !== 'all' && (item.sentiment || '').toLowerCase() !== sentimentFilter) return false;
+        if (sentimentFilter !== 'all' && normalizeSentimentLabel(item.sentiment) !== sentimentFilter) return false;
         return true;
       }),
     [allCompanyItems, eventFilter, sentimentFilter]
@@ -72,63 +95,62 @@ export function NewsReportContent({ report }) {
     const isUnfiltered = eventFilter === 'all' && sentimentFilter === 'all';
     const items = activeCompanyItems;
     const total = items.length;
-    const c = { positive: 0, negative: 0, neutral: 0, mixed: 0 };
+    const c = { positive: 0, negative: 0, neutral: 0 };
     for (const item of items) {
-      const s = (item.sentiment || 'neutral').toLowerCase();
-      c[s in c ? s : 'neutral'] += 1;
+      const s = normalizeSentimentLabel(item.sentiment);
+      c[s] += 1;
     }
 
     if (total === 0) {
       return {
         total: 0,
         counts: c,
-        percentages: { positive: 0, negative: 0, neutral: 0, mixed: 0 },
+        percentages: { positive: 0, negative: 0, neutral: 0 },
         netScore: 0,
-        overallLabel: 'No Matching Items',
-        summaryText: `No company-specific articles matched the active filter within the ${meta.lookback_days || 30}-day lookback window.`,
+        overallLabel: isUnfiltered && overview?.overall_sentiment ? normalizeOverallDisplayLabel(overview.overall_sentiment) : 'No Matching Items',
+        summaryText: isUnfiltered && overview?.executive_summary
+          ? overview.executive_summary
+          : `No company-specific articles matched the active filter within the ${meta.lookback_days || 30}-day lookback window.`,
       };
     }
 
     const posPct = Number(((c.positive / total) * 100).toFixed(1));
     const negPct = Number(((c.negative / total) * 100).toFixed(1));
-    const mixPct = Number(((c.mixed / total) * 100).toFixed(1));
-    const neuPct = Number(Math.max(0, 100 - posPct - negPct - mixPct).toFixed(1));
-    const net = Number(((c.positive - c.negative) / total).toFixed(4));
-    let label = 'Neutral';
-    if (c.mixed > 0 && c.mixed >= Math.max(c.positive, c.negative)) label = 'Mixed';
-    else if (c.positive > 0 && c.negative > 0 && Math.abs(posPct - negPct) <= 12) label = 'Mixed';
-    else if (net >= 0.25 && c.positive > c.negative) label = 'Positive';
-    else if (net >= 0.12 && c.positive > c.negative) label = 'Slightly Positive';
-    else if (net <= -0.25 && c.negative > c.positive) label = 'Negative';
-    else if (net <= -0.12 && c.negative > c.positive) label = 'Slightly Negative';
+    const neuPct = Number(Math.max(0, 100 - posPct - negPct).toFixed(1));
+    const { label, netScore: net } = classifyScoreToLabel(c, total);
 
     const scopeParts = [];
     if (eventFilter !== 'all') scopeParts.push(eventFilter);
     if (sentimentFilter !== 'all') scopeParts.push(`${sentimentFilter} tone`);
-    const summaryText = isUnfiltered && overview?.executive_summary
+    const cleanedExec = overview?.executive_summary
       ? overview.executive_summary
-      : `Filtered view (${scopeParts.join(' · ')}): ${total} reconciled item${total === 1 ? '' : 's'} — ${c.positive} positive (${posPct}%), ${c.neutral} neutral (${neuPct}%), ${c.mixed} mixed (${mixPct}%), and ${c.negative} negative (${negPct}%). Net directional score: ${net >= 0 ? '+' : ''}${net.toFixed(2)}.`;
+          .replace(/,\s*\d+(?:\.\d+)?%\s*mixed\b/gi, '')
+          .replace(/^(Mixed|Slightly\s+Positive|Slightly\s+Negative)\b/, label)
+      : '';
+    const summaryText = isUnfiltered && cleanedExec
+      ? cleanedExec
+      : `Filtered view (${scopeParts.join(' · ')}): ${total} reconciled item${total === 1 ? '' : 's'} — ${c.positive} positive (${posPct}%), ${c.neutral} neutral (${neuPct}%), and ${c.negative} negative (${negPct}%). Net directional score: ${net >= 0 ? '+' : ''}${net.toFixed(2)}.`;
 
     return {
       total,
       counts: c,
-      percentages: { positive: posPct, negative: negPct, neutral: neuPct, mixed: mixPct },
+      percentages: { positive: posPct, negative: negPct, neutral: neuPct },
       netScore: net,
-      overallLabel: isUnfiltered && overview?.overall_sentiment ? overview.overall_sentiment : label,
+      overallLabel: isUnfiltered && overview?.overall_sentiment ? normalizeOverallDisplayLabel(overview.overall_sentiment) : label,
       summaryText,
     };
   }, [activeCompanyItems, eventFilter, sentimentFilter, overview, meta.lookback_days]);
 
   const applyFilters = (item) => {
     if (eventFilter !== 'all' && item.event_category !== eventFilter) return false;
-    if (sentimentFilter !== 'all' && (item.sentiment || '').toLowerCase() !== sentimentFilter) return false;
+    if (sentimentFilter !== 'all' && normalizeSentimentLabel(item.sentiment) !== sentimentFilter) return false;
     return true;
   };
 
   const filteredSummaries = useMemo(() => {
     return eventSummaries.filter((s) => {
       if (eventFilter !== 'all' && s.event_category !== eventFilter) return false;
-      if (sentimentFilter !== 'all' && (s.sentiment || '').toLowerCase() !== sentimentFilter) return false;
+      if (sentimentFilter !== 'all' && normalizeSentimentLabel(s.sentiment) !== sentimentFilter) return false;
       return true;
     });
   }, [eventSummaries, eventFilter, sentimentFilter]);
@@ -188,7 +210,27 @@ export function NewsReportContent({ report }) {
 
         <p className="news-exec-summary">{activeStats.summaryText}</p>
         <p className="muted-caption" style={{ marginTop: 6 }}>
-          Sentiment distribution reflects % share across Positive / Neutral / Mixed / Negative items; Net Sentiment Score measures directional balance (-1.00 to +1.00) and does not imply price appreciation.
+          Sentiment distribution reflects % share across Positive / Neutral / Negative items; Net Sentiment Score measures directional balance (-1.00 to +1.00, Positive = +1, Neutral = 0, Negative = -1; Positive &ge; +0.12, Negative &le; -0.12, else Neutral). Overall sentiment aggregates all retained items and is shown separately from Financial News and Financially Material developments.
+        </p>
+        {(overview.official_evidence_breakdown || overview.secondary_news_evidence_breakdown || overview.evidence_breakdown) && (
+          <p className="muted-caption" style={{ marginTop: 4 }}>
+            <strong>Evidence completeness (separated):</strong>{' '}
+            Official Sources ({overview.official_evidence_breakdown?.total ?? overview.official_announcement_count ?? officialAnnouncements.length}):{' '}
+            {overview.official_evidence_breakdown?.complete_text ?? 0} complete text ·{' '}
+            {overview.official_evidence_breakdown?.summary_or_metadata_only ?? 0} metadata/summary only ·{' '}
+            {overview.official_evidence_breakdown?.headline_only ?? 0} headline-only{' | '}
+            Secondary News &amp; Commentary ({overview.secondary_news_evidence_breakdown?.total ?? overview.news_count ?? newsArticles.length}):{' '}
+            {overview.secondary_news_evidence_breakdown?.full_article ?? overview.evidence_breakdown?.full_article ?? 0} full article(s) ·{' '}
+            {overview.secondary_news_evidence_breakdown?.snippet ?? overview.evidence_breakdown?.snippet ?? 0} snippet(s) ·{' '}
+            {overview.secondary_news_evidence_breakdown?.headline_only ?? overview.evidence_breakdown?.headline_only ?? 0} headline-only
+          </p>
+        )}
+
+        <p className="muted-caption" style={{ marginTop: 4 }}>
+          <strong>Coverage counts:</strong>{' '}
+          <strong>{overview.retained_article_count ?? activeStats.total}</strong> retained item(s) ({overview.official_announcement_count ?? officialAnnouncements.length} official · {overview.news_count ?? newsArticles.length} news/commentary) ·{' '}
+          <strong>{overview.unique_underlying_event_count ?? overview.unique_event_count ?? activeStats.total}</strong> unique underlying event(s) ·{' '}
+          <strong>{overview.independent_source_count ?? sourceDiagnostics.filter((d) => (d.retained_count || 0) > 0).length}</strong> independent source(s)
         </p>
 
         {/* Stacked percentage bar */}
@@ -199,9 +241,6 @@ export function NewsReportContent({ report }) {
             )}
             {activeStats.percentages.neutral > 0 && (
               <div className="bar-neu" style={{ width: `${activeStats.percentages.neutral}%` }} title={`Neutral: ${activeStats.percentages.neutral}%`} />
-            )}
-            {activeStats.percentages.mixed > 0 && (
-              <div className="bar-mix" style={{ width: `${activeStats.percentages.mixed}%` }} title={`Mixed: ${activeStats.percentages.mixed}%`} />
             )}
             {activeStats.percentages.negative > 0 && (
               <div className="bar-neg" style={{ width: `${activeStats.percentages.negative}%` }} title={`Negative: ${activeStats.percentages.negative}%`} />
@@ -216,10 +255,6 @@ export function NewsReportContent({ report }) {
               <span>Neutral</span>
               <strong>{activeStats.counts.neutral || 0} ({activeStats.percentages.neutral || 0}%)</strong>
             </div>
-            <div className="nsm-card mix">
-              <span>Mixed</span>
-              <strong>{activeStats.counts.mixed || 0} ({activeStats.percentages.mixed || 0}%)</strong>
-            </div>
             <div className="nsm-card neg">
               <span>Negative</span>
               <strong>{activeStats.counts.negative || 0} ({activeStats.percentages.negative || 0}%)</strong>
@@ -233,20 +268,40 @@ export function NewsReportContent({ report }) {
           {overview.corporate_business_sentiment && (
             <div className="dual-sentiment-strip">
               <div className="dual-dim-box">
-                <span>Corporate &amp; Filing Tone</span>
+                <span>Material Corporate &amp; Operational Tone</span>
                 <strong>
-                  {overview.corporate_business_sentiment.overall_sentiment} ({overview.corporate_business_sentiment.count} items · Net{' '}
+                  {normalizeOverallDisplayLabel(overview.corporate_business_sentiment.overall_sentiment)} ({overview.corporate_business_sentiment.count} items · Net{' '}
                   {overview.corporate_business_sentiment.net_sentiment_score >= 0 ? '+' : ''}
                   {Number(overview.corporate_business_sentiment.net_sentiment_score).toFixed(2)})
                 </strong>
               </div>
+              {overview.financial_news_sentiment && (
+                <div className="dual-dim-box">
+                  <span>Financial News Tone</span>
+                  <strong>
+                    {normalizeOverallDisplayLabel(overview.financial_news_sentiment.overall_sentiment)} ({overview.financial_news_sentiment.count} items · Net{' '}
+                    {overview.financial_news_sentiment.net_sentiment_score >= 0 ? '+' : ''}
+                    {Number(overview.financial_news_sentiment.net_sentiment_score).toFixed(2)})
+                  </strong>
+                </div>
+              )}
               {overview.market_investor_sentiment && (
                 <div className="dual-dim-box">
                   <span>Market &amp; Analyst Commentary Tone</span>
                   <strong>
-                    {overview.market_investor_sentiment.overall_sentiment} ({overview.market_investor_sentiment.count} items · Net{' '}
+                    {normalizeOverallDisplayLabel(overview.market_investor_sentiment.overall_sentiment)} ({overview.market_investor_sentiment.count} items · Net{' '}
                     {overview.market_investor_sentiment.net_sentiment_score >= 0 ? '+' : ''}
                     {Number(overview.market_investor_sentiment.net_sentiment_score).toFixed(2)})
+                  </strong>
+                </div>
+              )}
+              {overview.official_announcement_sentiment && (
+                <div className="dual-dim-box">
+                  <span>Official Announcements &amp; Filings Tone</span>
+                  <strong>
+                    {normalizeOverallDisplayLabel(overview.official_announcement_sentiment.overall_sentiment)} ({overview.official_announcement_sentiment.count} items · Net{' '}
+                    {overview.official_announcement_sentiment.net_sentiment_score >= 0 ? '+' : ''}
+                    {Number(overview.official_announcement_sentiment.net_sentiment_score).toFixed(2)})
                   </strong>
                 </div>
               )}
@@ -297,9 +352,15 @@ export function NewsReportContent({ report }) {
             ))}
         </div>
 
+        {breakdown.reconciliation_note && (
+          <p className="muted-caption" style={{ marginTop: 8 }}>
+            {breakdown.reconciliation_note}
+          </p>
+        )}
+
         <div className="news-filter-bar">
           <span className="muted-caption">Filter by tone:</span>
-          {['all', 'positive', 'neutral', 'mixed', 'negative'].map((s) => (
+          {['all', 'positive', 'neutral', 'negative'].map((s) => (
             <button
               key={s}
               type="button"
@@ -331,10 +392,13 @@ export function NewsReportContent({ report }) {
               <article key={idx} className="event-summary-card compact-card">
                 <div className="esc-header">
                   <div className="esc-tags">
-                    <span className={`item-type-tag ${sum.item_type_label === 'Official Announcement' ? 'official' : 'news'}`}>
-                      {sum.item_type_label}
+                    <span className={`item-type-tag ${(sum.source_type || sum.item_type_label || '').includes('Newsroom') || (sum.source_type || sum.item_type_label || '').includes('Investor') || (sum.source_type || sum.item_type_label || '').includes('Filing') || (sum.source_type || sum.item_type_label || '').includes('Official') ? 'official' : 'news'}`}>
+                      {sum.source_type || sum.item_type_label}
                     </span>
                     <span className="event-type-tag">{sum.event_subtype || sum.event_category}</span>
+                    {sum.financial_relevance_category && (
+                      <span className="event-stage-tag">{sum.financial_relevance_category}</span>
+                    )}
                     {sum.evidence_label && <span className="evidence-tag">{sum.evidence_label}</span>}
                     {sum.event_stage && (
                       <span className="event-stage-tag">{sum.event_stage}</span>
@@ -503,10 +567,17 @@ export function NewsReportContent({ report }) {
                 <div className="nic-top">
                   <div className="nic-badges">
                     <span className="item-type-tag official">
-                      <FileText size={12} /> Official Announcement{item.filing_type ? ` · ${item.filing_type}` : ''}
+                      <FileText size={12} /> {item.source_type || (item.disclosure_origin === 'company_press_release' ? 'Company Newsroom / Press Release' : 'SEC Regulatory Filing')}{item.filing_type && !['Official Press Release', 'Investor Relations Release'].includes(item.filing_type) ? ` · ${item.filing_type}` : ''}
                     </span>
-                    <span className="event-type-tag">{item.event_subtype || item.event_category}</span>
-                    {item.evidence_label && <span className="evidence-tag">{item.evidence_label}</span>}
+                    <span className="event-type-tag">{item.exchange_disclosure_kind || item.event_subtype || item.event_category}</span>
+                    {item.financial_relevance_category && (
+                      <span className="event-stage-tag">{item.financial_relevance_category}</span>
+                    )}
+                    {(item.evidence_completeness || item.evidence_label) && (
+                      <span className="evidence-tag">
+                        {item.source_verification ? `${item.source_verification} · ` : ''}{item.evidence_completeness || item.evidence_label}
+                      </span>
+                    )}
                     {item.event_stage && <span className="event-stage-tag">{item.event_stage}</span>}
                   </div>
                   <SentimentPill sentiment={item.sentiment} signalStrength={item.signal_strength} />
@@ -521,7 +592,7 @@ export function NewsReportContent({ report }) {
                   <span><Calendar size={12} /> Published: {item.published_display || 'Publication Date Unavailable'}</span>
                   {item.source_url ? (
                     <a href={item.source_url} target="_blank" rel="noopener noreferrer" className="news-source-link">
-                      View Official Filing <ExternalLink size={12} />
+                      {['company_press_release', 'investor_relations'].includes(item.disclosure_origin) ? 'View Official Announcement' : 'View Official Filing'} <ExternalLink size={12} />
                     </a>
                   ) : (
                     <span className="muted-caption">Link unavailable</span>
@@ -560,8 +631,11 @@ export function NewsReportContent({ report }) {
               <div key={idx} className="news-item-card">
                 <div className="nic-top">
                   <div className="nic-badges">
-                    <span className="item-type-tag news">Financial News</span>
-                    <span className="event-type-tag">{item.event_subtype || item.event_category}</span>
+                    <span className="item-type-tag news">{item.source_type || 'Secondary Financial News'}</span>
+                    <span className="event-type-tag">{item.exchange_disclosure_kind || item.event_subtype || item.event_category}</span>
+                    {item.financial_relevance_category && (
+                      <span className="event-stage-tag">{item.financial_relevance_category}</span>
+                    )}
                     {item.evidence_label && <span className="evidence-tag">{item.evidence_label}</span>}
                     {item.event_stage && <span className="event-stage-tag">{item.event_stage}</span>}
                   </div>

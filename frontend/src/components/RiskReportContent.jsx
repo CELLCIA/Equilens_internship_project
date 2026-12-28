@@ -129,7 +129,8 @@ export function RiskReportContent({ report, compact = false }) {
             <p className="muted-caption" style={{ marginTop: 4 }}>
               Window: <strong>{meta.analysis_period || '1 Year'}</strong> ·{' '}
               Trading Days: <strong>{vol.trading_days_analyzed ?? 0}</strong> ·{' '}
-              Data Completeness: <strong>{completeness.completeness_score_percent ?? 0}%</strong>
+              Core Pillar Availability: <strong>{completeness.pillar_availability_percent ?? completeness.completeness_score_percent ?? 0}%</strong> ({completeness.present_pillars ?? 0}/{completeness.total_pillars ?? 4})
+              {completeness.has_metric_gaps ? ' (with partial metric notes)' : ''}
               {meta.latest_trading_date && ` · Latest Price Date: ${meta.latest_trading_date}`}
             </p>
           </div>
@@ -408,6 +409,11 @@ export function RiskReportContent({ report, compact = false }) {
                 ))}
               </div>
             )}
+            {secRisks.analyst_commentary_notes?.length > 0 && (
+              <p className="muted-caption" style={{ marginTop: 10 }}>
+                Note: {secRisks.analyst_commentary_notes.length} external analyst rating/valuation commentary item(s) were tracked separately and excluded from business/sector risk counts.
+              </p>
+            )}
           </div>
         </div>
       </section>
@@ -416,7 +422,10 @@ export function RiskReportContent({ report, compact = false }) {
       <section className="report-section-block tight-section">
         <div className="eyebrow">CROSS-AGENT VERIFICATION</div>
         <h4>Conflicting Findings Across Agents</h4>
-        <p className="muted-caption" style={{ marginBottom: 12 }}>{conflicts.summary}</p>
+        <p className="muted-caption" style={{ marginBottom: 6 }}>{conflicts.summary}</p>
+        {conflicts.alignment_explanation && (
+          <p className="muted-caption" style={{ marginBottom: 12 }}>{conflicts.alignment_explanation}</p>
+        )}
 
         {Object.keys(conflicts.agent_stances || {}).length > 0 && (
           <div className="risk-stance-strip">

@@ -45,6 +45,35 @@ class UserOut(BaseModel):
 
 AgentType = Literal["fundamental", "technical", "news", "risk"]
 ReportingBasis = Literal["annual", "quarterly"]
+OptionalFindingKey = Literal[
+    "company_overview",
+    "executive_summary",
+    "fundamental_analysis",
+    "technical_analysis",
+    "news_sentiment",
+    "risk_assessment",
+    "conflicting_findings",
+]
+ExportFormat = Literal["pdf", "markdown"]
+
+
+class ReportExportGenerateIn(BaseModel):
+    selected_findings: list[OptionalFindingKey] = Field(default_factory=list)
+    export_format: ExportFormat = "pdf"
+
+
+class ReportExportConfirmIn(BaseModel):
+    export_token: str = Field(min_length=20)
+
+
+class ReportDownloadStatusOut(BaseModel):
+    task_id: str
+    download_count: int = 0
+    last_downloaded_at: datetime | None = None
+    last_selected_findings: list[str] = Field(default_factory=list)
+    last_export_format: ExportFormat | None = None
+    report_ready: bool = False
+    incomplete_analyses: list[dict[str, str]] = Field(default_factory=list)
 
 class ResearchCreate(BaseModel):
     company_name: str = Field(min_length=1, max_length=200)
@@ -108,6 +137,10 @@ class ResearchOut(BaseModel):
     execution_plan: list[str] = Field(default_factory=list)
     retry_counts: dict[str, int] = Field(default_factory=dict)
     executions: list[AgentExecutionOut] = Field(default_factory=list)
+    report_download_count: int = 0
+    last_report_downloaded_at: datetime | None = None
+    last_report_findings: list[str] | None = None
+    last_report_format: str | None = None
     model_config = ConfigDict(from_attributes=True)
 
 class WatchlistCreate(BaseModel):

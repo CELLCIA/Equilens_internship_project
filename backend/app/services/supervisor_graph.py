@@ -73,20 +73,27 @@ def _is_finite_num(val: Any) -> bool:
 
 
 def _is_permanent_error(exc: Exception) -> bool:
-    """Return True when retrying cannot resolve the underlying error."""
+    """Return True only when retrying cannot resolve the underlying error."""
     if isinstance(exc, (OutputValidationError, ValueError, LookupError, TypeError, KeyError)):
         return True
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return False
+    if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
+        return False
+
     msg = str(exc).lower()
     permanent_phrases = (
-        "not found",
-        "empty",
-        "unsupported",
-        "mismatch",
+        "unsupported exchange",
+        "unsupported agent",
         "invalid ticker",
         "listed on",
         "could not be resolved",
-        "validation failed",
-        "must be",
+        "ticker mismatch",
+        "validation failed for",
+        "stock validation failed",
+        "research task not found",
+        "at least one research agent must be selected",
+        "output validation failed",
     )
     return any(p in msg for p in permanent_phrases)
 
@@ -427,19 +434,21 @@ class SupervisorGraphService:
             current_batch = pending_indep
             detail = f"Planned independent batch={current_batch}; reused={reused}."
         elif pending_risk:
-            # Verify Risk Analysis prerequisites (>= 2 valid completed analytical agents)
+            # Verify Risk Analysis prerequisites (>= 2 valid, output-validated independent analytical reports)
             valid_prereqs = [
                 ag for ag in INDEPENDENT_AGENTS
-                if statuses.get(ag) == "completed" and isinstance(results.get(ag), dict)
+                if statuses.get(ag) == "completed"
+                and isinstance(results.get(ag), dict)
+                and validate_agent_output(ag, results[ag], state["stock_symbol"], state["exchange"])["valid"]
             ]
             if len(valid_prereqs) >= MIN_RISK_PREREQUISITES:
                 current_batch = ["risk"]
-                detail = f"Prerequisites satisfied ({valid_prereqs}); scheduled Risk Analysis."
+                detail = f"Prerequisites validated ({valid_prereqs}); scheduled Risk Analysis."
             else:
                 statuses["risk"] = "unavailable"
                 req_err = (
-                    f"Risk Analysis could not execute because prerequisite agent reports are unavailable "
-                    f"({len(valid_prereqs)}/{MIN_RISK_PREREQUISITES} completed: {valid_prereqs or 'none'})."
+                    f"Risk Analysis could not execute because valid prerequisite agent reports are unavailable "
+                    f"({len(valid_prereqs)}/{MIN_RISK_PREREQUISITES} valid completed: {valid_prereqs or 'none'})."
                 )
                 errors["risk"] = req_err
                 missing.append({
@@ -448,7 +457,7 @@ class SupervisorGraphService:
                     "reason": req_err,
                 })
                 self._emit_status("risk", "unavailable", {"error_message": req_err})
-                detail = f"Marked risk unavailable due to missing prerequisites ({len(valid_prereqs)}/{MIN_RISK_PREREQUISITES})."
+                detail = f"Marked risk unavailable due to missing/invalid prerequisites ({len(valid_prereqs)}/{MIN_RISK_PREREQUISITES})."
         else:
             detail = f"All requested agents already resolved; reused={reused}."
 
@@ -787,6 +796,73 @@ class SupervisorGraphService:
             else:
                 final_status = "failed"
 
+            # Collect actual data completeness / evidence / freshness gaps from completed reports
+            data_gaps: list[dict[str, str]] = []
+            f_rep = results.get("fundamental") if statuses.get("fundamental") == "completed" else None
+            if isinstance(f_rep, dict):
+                f_comp = (f_rep.get("data_quality_audit") or {}).get("company_level") or {}
+                core_m = f_comp.get("missing_core_values_count")
+                eff_m = core_m if core_m is not None else f_comp.get("missing_values_count", 0)
+                if eff_m > 0:
+                    data_gaps.append({
+                        "source": "Fundamental Financial Statements",
+                        "detail": f"{eff_m} missing core financial metric cell(s) across analyzed fiscal periods.",
+                    })
+                opt_cnt = f_comp.get("missing_optional_count", 0)
+                meta_cnt = f_comp.get("missing_metadata_count", 0) + f_comp.get("missing_macro_count", 0)
+                if opt_cnt > 0 or meta_cnt > 0:
+                    data_gaps.append({
+                        "source": "Fundamental Optional & Metadata Fields",
+                        "detail": f"{opt_cnt} optional metric cell(s) and {meta_cnt} metadata/macro cell(s) were not supplied by the provider feed.",
+                    })
+                if (f_rep.get("peer_comparison") or {}).get("status") == "unavailable":
+                    sym_disp = state.get("stock_symbol") or (f_rep.get("company_overview") or {}).get("ticker") or "this company"
+                    data_gaps.append({
+                        "source": "Fundamental Peer Comparison",
+                        "detail": (
+                            f"Peer comparison was not performed for {sym_disp}: comparable live peer financial data "
+                            "could not be reliably matched by industry classification, currency, and fiscal period."
+                        ),
+                    })
+
+            t_rep = results.get("technical") if statuses.get("technical") == "completed" else None
+            if isinstance(t_rep, dict):
+                if (t_rep.get("forecast") or {}).get("status") != "ready":
+                    data_gaps.append({
+                        "source": "Technical ML Price Forecast",
+                        "detail": (t_rep.get("forecast") or {}).get("message") or "Forecast unavailable for this historical window.",
+                    })
+                if (t_rep.get("meta") or {}).get("provider_note"):
+                    data_gaps.append({
+                        "source": "Technical Exchange Coverage",
+                        "detail": str(t_rep["meta"]["provider_note"]),
+                    })
+
+            n_rep = results.get("news") if statuses.get("news") == "completed" else None
+            if isinstance(n_rep, dict):
+                ev_bk = (n_rep.get("sentiment_overview") or {}).get("evidence_breakdown") or {}
+                hl_only = ev_bk.get("headline_only", 0)
+                if hl_only > 0:
+                    data_gaps.append({
+                        "source": "News Evidence Depth",
+                        "detail": f"{hl_only} retained news item(s) had headline-only evidence without full article body text.",
+                    })
+                feed_sum = (n_rep.get("meta") or {}).get("feed_availability_summary") or {}
+                if feed_sum.get("is_partial_coverage"):
+                    data_gaps.append({
+                        "source": "News Feed Availability",
+                        "detail": f"Partial coverage: {', '.join(feed_sum.get('failed_or_unavailable_sources') or [])} unavailable.",
+                    })
+
+            r_rep = results.get("risk") if statuses.get("risk") == "completed" else None
+            if isinstance(r_rep, dict):
+                r_miss = r_rep.get("missing_or_outdated_info") or {}
+                for out_it in (r_miss.get("outdated_items") or []):
+                    data_gaps.append({
+                        "source": f"Outdated Signal ({out_it.get('source', 'Source')})",
+                        "detail": str(out_it.get("reason") or "Exceeds freshness window."),
+                    })
+
             limitations: list[str] = [
                 "Orchestration coordinates existing specialized agents deterministically; no LLM hallucination or synthetic metric generation is performed."
             ]
@@ -799,10 +875,20 @@ class SupervisorGraphService:
                 limitations.append(
                     f"Unrequested agents ({', '.join(a.title() for a in unrequested)}) were skipped as instructed by the user."
                 )
-            r_rep = results.get("risk") if statuses.get("risk") == "completed" else None
+            if isinstance(f_rep, dict) and (f_rep.get("ml_financial_health_classification") or {}).get("probability_interpretation"):
+                limitations.append(
+                    f"Fundamental ML Classifier: {f_rep['ml_financial_health_classification']['probability_interpretation']}"
+                )
+            if isinstance(t_rep, dict):
+                dir_note = ((t_rep.get("forecast") or {}).get("model_evaluation") or {}).get("directional_reliability_note")
+                if dir_note:
+                    limitations.append(f"Technical Forecast Reliability: {dir_note}")
             if isinstance(r_rep, dict):
-                for lim in (r_rep.get("uncertainty_and_limitations") or [])[:3]:
+                for lim in (r_rep.get("uncertainty_and_limitations") or [])[:4]:
                     if isinstance(lim, dict) and lim.get("detail"):
+                        # Avoid repeating 100% completeness wording when detailed metric/evidence gaps exist
+                        if data_gaps and "all 4 analytical pillars were present" in lim["detail"].lower():
+                            continue
                         limitations.append(f"{lim.get('area', 'Risk')}: {lim['detail']}")
 
             summary_parts: list[str] = []
@@ -848,6 +934,10 @@ class SupervisorGraphService:
                 "missing_or_unavailable_information": {
                     "missing_agents": missing_info,
                     "not_requested_agents": unrequested,
+                    "data_completeness_gaps": data_gaps,
+                    "execution_note": (
+                        f"{len(completed_req)}/{len(selected)} requested agent(s) completed execution."
+                    ),
                 },
                 "research_limitations": limitations,
                 "overall_research_summary": " ".join(summary_parts),

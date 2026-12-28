@@ -240,8 +240,13 @@ def test_full_analysis_report_generation():
     report = agent.run_analysis(company_name="Apple Inc.", ticker="AAPL", market="NASDAQ")
 
     assert report["meta"]["ticker"] == "AAPL"
-    assert report["meta"]["is_dataset_company"] is True
+    assert report["meta"]["is_dataset_company"] is False
+    assert "Yahoo Finance" in report["meta"]["dataset_source"]
+    assert report["meta"]["latest_financial_year"] >= 2024
+    assert report["meta"]["latest_period_end_date"] is not None
     assert "ml_financial_health_classification" in report
+    assert report["ml_financial_health_classification"]["features_source"] == "Live Yahoo Finance Financial Statements"
+    assert report["ml_financial_health_classification"]["live_features_calculated"] is True
     assert "overall_fundamental_assessment" in report
     assert "strengths" in report["overall_fundamental_assessment"]
     assert "weaknesses_and_risks" in report["overall_fundamental_assessment"]

@@ -375,6 +375,7 @@ class TechnicalAnalysisService:
                 "stock_median_volatility": None,
                 "stock_p75_volatility": None,
                 "universe_p75_benchmark": UNIVERSE_VOLATILITY_P75_ANNUALIZED,
+                "measurement_period": "Trailing 20 trading days",
                 "annualization_convention": "20-trading-day rolling std of daily returns * sqrt(252)",
                 "classification": "Insufficient Data",
                 "is_stable": None,
@@ -423,6 +424,7 @@ class TechnicalAnalysisService:
             "stock_median_volatility": _safe_float(stock_p50, 2),
             "stock_p75_volatility": _safe_float(stock_p75, 2),
             "universe_p75_benchmark": UNIVERSE_VOLATILITY_P75_ANNUALIZED,
+            "measurement_period": "Trailing 20 trading days",
             "annualization_convention": "20-trading-day rolling std of daily returns * sqrt(252)",
             "classification": classification,
             "is_stable": not is_unstable,
@@ -507,9 +509,24 @@ class TechnicalAnalysisService:
         try:
             cv = self.run_chronological_validation(sample_stride=50, max_origins_per_ticker=15)
             if isinstance(cv, dict) and cv.get("status") == "completed":
+                s = cv.get("summary") or {}
+                h5_acc = (s.get("horizon_5d") or {}).get("directional_accuracy_percent")
+                h21_acc = (s.get("horizon_21d") or {}).get("directional_accuracy_percent")
+                weak_dir = any(
+                    acc is not None and acc < 55.0
+                    for acc in (h5_acc, h21_acc)
+                )
                 self._cached_cv_summary = {
+                    "model_evaluated": self.bundle_meta.get("model_name", "Extra Trees Regressor"),
+                    "training_vs_testing_split": "First 80% historical window vs final chronological 20% out-of-sample test slice per ticker",
+                    "leakage_prevention": "Recursive features recomputed strictly from trailing prices up to each origin date without future look-ahead.",
                     "methodology": cv.get("methodology"),
-                    "summary": cv.get("summary"),
+                    "summary": s,
+                    "directional_reliability_note": (
+                        "Directional accuracy near ~50% is comparable to a coin-flip baseline, indicating low directional reliability even when point-price MAPE is low."
+                        if weak_dir
+                        else "Evaluated chronologically out of sample; directional accuracy remains subject to regime shifts."
+                    ),
                 }
         except Exception:
             self._cached_cv_summary = None
@@ -600,14 +617,20 @@ class TechnicalAnalysisService:
             forecast_outlook = "Positive"
             expected_direction = f"Upward Estimate (+{tot_chg:.2f}%)"
             dir_phrase = "a modest upward drift"
+            outlook_reason = f"Projected cumulative return ({tot_chg:+.2f}%) exceeds the +0.75% directional threshold."
         elif tot_chg <= -0.75:
             forecast_outlook = "Negative"
             expected_direction = f"Downward Estimate ({tot_chg:.2f}%)"
             dir_phrase = "a modest downward drift"
+            outlook_reason = f"Projected cumulative return ({tot_chg:+.2f}%) falls below the -0.75% directional threshold."
         else:
             forecast_outlook = "Mixed"
             expected_direction = f"Mixed / Near Current Price ({tot_chg:+.2f}%)"
             dir_phrase = "mixed or mostly steady movement near current prices"
+            outlook_reason = (
+                f"Projected cumulative return ({tot_chg:+.2f}%) lies within the ±0.75% neutral band, "
+                "which is classified as Mixed rather than a strong directional forecast."
+            )
 
         model_eval = self._get_cached_model_evaluation()
 
@@ -620,6 +643,7 @@ class TechnicalAnalysisService:
             "horizon_mode": horizon_mode,
             "horizon_label": horizon_label,
             "forecast_outlook": forecast_outlook,
+            "outlook_threshold_note": outlook_reason,
             "expected_direction": expected_direction,
             "volatility_classification": vol_info["classification"],
             "volatility_reason": vol_info["reason"],
@@ -638,7 +662,7 @@ class TechnicalAnalysisService:
             ),
             "plain_summary": (
                 f"Over the next {horizon} trading sessions, historical technical patterns suggest {dir_phrase}. "
-                "Forecasts are non-guaranteed statistical estimates rather than promised market returns."
+                f"{outlook_reason} Forecasts are non-guaranteed statistical estimates rather than promised market returns."
             ),
             "explanation": (
                 f"Generated recursively over {horizon} future trading sessions using historical {self.bundle_meta.get('price_column', 'Adj Close')} "
@@ -701,7 +725,9 @@ class TechnicalAnalysisService:
         """Evaluate multiple indicator conditions and explain trend consensus vs disagreements."""
         bullish: list[str] = []
         bearish: list[str] = []
+        neutral_signals: list[str] = []
         warnings: list[str] = []
+        signal_breakdown: list[dict[str, str]] = []
 
         price = _safe_float(latest_row.get("price"), 4)
         sma20 = _safe_float(latest_row.get("sma_20"), 4)
@@ -717,9 +743,13 @@ class TechnicalAnalysisService:
         # 1. Moving average trend alignment
         if sma20 is not None and sma50 is not None:
             if sma20 > sma50:
-                bullish.append(f"SMA 20 ({sma20:,.2f}) is above SMA 50 ({sma50:,.2f}), reflecting positive short-to-medium trend alignment.")
+                msg = f"SMA 20 ({sma20:,.2f}) is above SMA 50 ({sma50:,.2f}), reflecting lagging short-to-medium average crossover support."
+                bullish.append(msg)
+                signal_breakdown.append({"indicator": "SMA 20 vs SMA 50", "direction": "Bullish", "detail": msg})
             else:
-                bearish.append(f"SMA 20 ({sma20:,.2f}) is below SMA 50 ({sma50:,.2f}), signaling weaker near-term trend structure.")
+                msg = f"SMA 20 ({sma20:,.2f}) is below SMA 50 ({sma50:,.2f}), signaling weaker near-term trend structure."
+                bearish.append(msg)
+                signal_breakdown.append({"indicator": "SMA 20 vs SMA 50", "direction": "Bearish", "detail": msg})
 
         if price is not None and sma50 is not None:
             if price > sma50:
@@ -729,6 +759,7 @@ class TechnicalAnalysisService:
                 else:
                     above_note += "."
                 bullish.append(above_note)
+                signal_breakdown.append({"indicator": "Price vs Moving Averages", "direction": "Bullish", "detail": above_note})
             else:
                 below_note = f"Price ({price:,.2f}) trades below SMA 50 ({sma50:,.2f})"
                 if sma200 is not None and price < sma200:
@@ -736,47 +767,80 @@ class TechnicalAnalysisService:
                 else:
                     below_note += "."
                 bearish.append(below_note)
+                signal_breakdown.append({"indicator": "Price vs Moving Averages", "direction": "Bearish", "detail": below_note})
 
         # 2. EMA 12 vs EMA 26
         if ema12 is not None and ema26 is not None:
             if ema12 > ema26:
-                bullish.append(f"EMA 12 ({ema12:,.2f}) stands above EMA 26 ({ema26:,.2f}), showing upward exponential momentum.")
+                msg = f"EMA 12 ({ema12:,.2f}) stands above EMA 26 ({ema26:,.2f}), showing upward exponential momentum."
+                bullish.append(msg)
+                signal_breakdown.append({"indicator": "EMA 12 vs EMA 26", "direction": "Bullish", "detail": msg})
             else:
-                bearish.append(f"EMA 12 ({ema12:,.2f}) stands below EMA 26 ({ema26:,.2f}), showing downward exponential momentum.")
+                msg = f"EMA 12 ({ema12:,.2f}) stands below EMA 26 ({ema26:,.2f}), showing downward exponential momentum."
+                bearish.append(msg)
+                signal_breakdown.append({"indicator": "EMA 12 vs EMA 26", "direction": "Bearish", "detail": msg})
 
         # 3. MACD Line, Signal Line, Histogram & Crossovers
         if macd is not None and macd_sig is not None:
             if macd > macd_sig:
-                bullish.append(f"MACD Line ({macd:.2f}) is above Signal Line ({macd_sig:.2f}).")
+                msg = f"MACD Line ({macd:.2f}) is above Signal Line ({macd_sig:.2f})."
+                bullish.append(msg)
+                signal_breakdown.append({"indicator": "MACD vs Signal", "direction": "Bullish", "detail": msg})
             else:
-                bearish.append(f"MACD Line ({macd:.2f}) is below Signal Line ({macd_sig:.2f}).")
+                msg = f"MACD Line ({macd:.2f}) is below Signal Line ({macd_sig:.2f})."
+                bearish.append(msg)
+                signal_breakdown.append({"indicator": "MACD vs Signal", "direction": "Bearish", "detail": msg})
 
         if macd_hist is not None:
             if macd_hist > 0:
-                bullish.append(f"Positive MACD Histogram (+{macd_hist:.2f}) indicates expanding bullish momentum.")
+                msg = f"Positive MACD Histogram (+{macd_hist:.2f}) indicates expanding bullish momentum."
+                bullish.append(msg)
+                signal_breakdown.append({"indicator": "MACD Histogram", "direction": "Bullish", "detail": msg})
             elif macd_hist < 0:
-                bearish.append(f"Negative MACD Histogram ({macd_hist:.2f}) indicates downward momentum pressure.")
+                msg = f"Negative MACD Histogram ({macd_hist:.2f}) indicates downward momentum pressure."
+                bearish.append(msg)
+                signal_breakdown.append({"indicator": "MACD Histogram", "direction": "Bearish", "detail": msg})
+            else:
+                msg = "MACD Histogram sits flat near 0.00 (neutral momentum)."
+                neutral_signals.append(msg)
+                signal_breakdown.append({"indicator": "MACD Histogram", "direction": "Neutral", "detail": msg})
 
         latest_cross = crossover_info.get("latest_crossover")
         if latest_cross:
             if "Bullish" in latest_cross["type"]:
-                bullish.append(f"Recent Bullish MACD Crossover recorded on {latest_cross['date']}.")
+                msg = f"Recent Bullish MACD Crossover recorded on {latest_cross['date']}."
+                bullish.append(msg)
+                signal_breakdown.append({"indicator": "MACD Crossover", "direction": "Bullish", "detail": msg})
             else:
-                bearish.append(f"Recent Bearish MACD Crossover recorded on {latest_cross['date']}.")
+                msg = f"Recent Bearish MACD Crossover recorded on {latest_cross['date']}."
+                bearish.append(msg)
+                signal_breakdown.append({"indicator": "MACD Crossover", "direction": "Bearish", "detail": msg})
 
         # 4. RSI Conditions
         rsi_state = "Neutral"
         if rsi is not None:
             if rsi > 70:
                 rsi_state = "Overbought"
-                warnings.append(f"RSI-14 is {rsi:.1f} (> 70 Overbought): elevated upward stretch carries pullback risk.")
+                msg = f"RSI-14 is {rsi:.1f} (> 70 Overbought): elevated upward stretch carries pullback risk."
+                warnings.append(msg)
+                signal_breakdown.append({"indicator": "RSI-14", "direction": "Neutral (Overbought Warning)", "detail": msg})
             elif rsi < 30:
                 rsi_state = "Oversold"
-                warnings.append(f"RSI-14 is {rsi:.1f} (< 30 Oversold): sharp selling pressure may precede consolidation.")
+                msg = f"RSI-14 is {rsi:.1f} (< 30 Oversold): sharp selling pressure may precede consolidation."
+                warnings.append(msg)
+                signal_breakdown.append({"indicator": "RSI-14", "direction": "Neutral (Oversold Warning)", "detail": msg})
             elif rsi >= 52:
-                bullish.append(f"RSI-14 ({rsi:.1f}) sits in constructive upward momentum territory (52–70).")
+                msg = f"RSI-14 ({rsi:.1f}) sits in constructive upward momentum territory (52–70)."
+                bullish.append(msg)
+                signal_breakdown.append({"indicator": "RSI-14", "direction": "Bullish", "detail": msg})
             elif rsi <= 48:
-                bearish.append(f"RSI-14 ({rsi:.1f}) reflects subdued or downward momentum (30–48).")
+                msg = f"RSI-14 ({rsi:.1f}) reflects subdued or downward momentum (30–48)."
+                bearish.append(msg)
+                signal_breakdown.append({"indicator": "RSI-14", "direction": "Bearish", "detail": msg})
+            else:
+                msg = f"RSI-14 ({rsi:.1f}) lies in the neutral equilibrium band (48–52), contributing neither bullish nor bearish vote."
+                neutral_signals.append(msg)
+                signal_breakdown.append({"indicator": "RSI-14", "direction": "Neutral", "detail": msg})
 
         # 5. Volatility warnings
         if vol_info.get("is_stable") is False:
@@ -833,21 +897,35 @@ class TechnicalAnalysisService:
 
         if sma20 is not None and sma50 is not None:
             if sma20 > sma50:
-                sma_summary = "The recent price trend is improving compared with prior weeks."
-                plain_bullish.append(sma_summary)
+                if overall == "Downward Trend":
+                    sma_summary = (
+                        "The 20-day moving average remains above the 50-day average as a lagging remnant of earlier strength, "
+                        "but current price action and momentum indicators have shifted downward."
+                    )
+                    plain_bullish.append("Lagging SMA 20 remains slightly above SMA 50 despite current downward pressure.")
+                else:
+                    sma_summary = "The recent price trend is improving compared with prior weeks."
+                    plain_bullish.append(sma_summary)
                 detected_conditions.append({
                     "code": "positive_trend",
                     "category": "Bullish",
-                    "title": "Positive Trend Conditions",
+                    "title": "Positive Short-to-Medium MA Alignment",
                     "meaning": sma_summary,
                 })
             else:
-                sma_summary = "The recent price trend has weakened compared with prior weeks."
-                plain_bearish.append(sma_summary)
+                if overall == "Upward Trend":
+                    sma_summary = (
+                        "The 20-day moving average remains below the 50-day average from prior weakness, "
+                        "even though faster momentum signals have turned positive."
+                    )
+                    plain_bearish.append("Lagging SMA 20 still sits below SMA 50 despite emerging upward momentum.")
+                else:
+                    sma_summary = "The recent price trend has weakened compared with prior weeks."
+                    plain_bearish.append(sma_summary)
                 detected_conditions.append({
                     "code": "negative_trend",
                     "category": "Bearish",
-                    "title": "Negative Trend Conditions",
+                    "title": "Negative Short-to-Medium MA Alignment",
                     "meaning": sma_summary,
                 })
         else:
@@ -993,12 +1071,19 @@ class TechnicalAnalysisService:
             "overall_trend": overall,
             "trend_direction": trend_direction,
             "trend_explanation": trend_explanation,
+            "scoring_rule_explanation": (
+                f"Trend consensus evaluates 7 directional conditions (consensus requires >=3 signals in one direction and a >=2 signal margin): "
+                f"{b_cnt} Bullish, {s_cnt} Bearish, {len(neutral_signals)} Neutral -> {overall}."
+            ),
             "supporting_indicators": supporting_indicators,
             "rsi_condition": rsi_state,
             "bullish_count": b_cnt,
             "bearish_count": s_cnt,
+            "neutral_count": len(neutral_signals),
             "bullish_conditions": bullish,
             "bearish_conditions": bearish,
+            "neutral_conditions": neutral_signals,
+            "signal_breakdown": signal_breakdown,
             "warnings": warnings,
             "detected_conditions": detected_conditions,
             "explanation": explanation,

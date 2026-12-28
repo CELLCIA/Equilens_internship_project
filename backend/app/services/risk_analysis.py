@@ -186,6 +186,8 @@ class RiskAnalysisService:
             "latest_rolling_20d_volatility": _safe_float(rolling_20.dropna().iloc[-1], 2) if not rolling_20.dropna().empty else None,
             "trading_days_analyzed": n_days,
             "return_observations": n_ret,
+            "measurement_period": f"Selected historical analysis window ({n_days} trading days / {n_ret} daily returns)",
+            "annualization_method": "Sample daily-return standard deviation * sqrt(252)",
             "currency": currency,
             "classification": classification,
             "risk_level": risk_level,
@@ -544,16 +546,16 @@ class RiskAnalysisService:
                 wk_str,
             )
 
+        # Preserve missing financial statement information purely as a data-quality note —
+        # NEVER push synthetic 'audit_missing' entries into financial_risks['risks'] where they would inflate financial risk points.
         comp_audit = audit.get("company_level") or {}
-        if comp_audit.get("missing_values_count", 0) > 0:
-            _add_risk(
-                "audit_missing",
-                "Incomplete Financial Statement Metrics",
-                "Low",
-                "Company Data Audit",
-                f"{comp_audit['missing_values_count']} missing field(s)",
-                comp_audit.get("audit_summary") or "Certain historical financial cells were unavailable in source records.",
-            )
+        missing_core = comp_audit.get("missing_core_values_count")
+        missing_cnt = missing_core if missing_core is not None else comp_audit.get("missing_values_count", 0)
+        data_quality_note = (
+            comp_audit.get("audit_summary")
+            if missing_cnt > 0 or comp_audit.get("missing_optional_count", 0) > 0
+            else "All evaluated core financial statement metrics were available."
+        )
 
         high_cnt = sum(1 for r in risks if r["severity"] == "High")
         mod_cnt = sum(1 for r in risks if r["severity"] == "Moderate")
@@ -575,6 +577,7 @@ class RiskAnalysisService:
             "financial_health_status": overall.get("financial_health_status") or ml_cls,
             "fundamental_verdict": overall.get("verdict"),
             "risks": risks,
+            "data_quality_note": data_quality_note,
             "strengths_noted": list(overall.get("key_strengths") or [])[:4],
             "summary": summary,
         }
@@ -613,6 +616,7 @@ class RiskAnalysisService:
             }
 
         risks: list[dict[str, Any]] = []
+        analyst_commentary_notes: list[dict[str, Any]] = []
         seen_headlines: set[str] = set()
 
         def _push(category: str, severity: str, title: str, item: dict[str, Any], detail: str) -> None:
@@ -636,6 +640,12 @@ class RiskAnalysisService:
         news_items = news_report.get("news_articles") or []
         peer_items = news_report.get("peer_and_industry_news") or []
         all_company = official_items + news_items
+
+        separate_business_risk_markers = (
+            "service outage", "outage", "lawsuit", "countersuit", "regulatory probe",
+            "antitrust", "supply chain disruption", "layoffs", "contract cancellation",
+            "contract loss", "factory shutdown", "data breach", "margin crunch", "memory crunch",
+        )
 
         for item in all_company:
             cat = item.get("event_category") or ""
@@ -669,24 +679,45 @@ class RiskAnalysisService:
                 )
                 _push("Business & Financing Risk", "Moderate", item.get("headline") or "Debt Issuance", item, detail)
 
-            # 3. Negative Operational / Corporate / M&A / Leadership Risks
+            # 3. Analyst Opinions / Price Targets / Valuation Commentary:
+            # Never treat standalone analyst ratings or price-target cuts as sector/business risks unless a separate operational/sector risk exists.
+            elif cat in {"Analyst Opinions and Price Targets", "Stock-Price Movement and Market Commentary"}:
+                matched_ops = [m for m in separate_business_risk_markers if m in hl_low]
+                if sent in {"negative", "mixed"} and matched_ops:
+                    sev = "High" if any(m in ("outage", "margin crunch", "memory crunch", "antitrust", "lawsuit", "data breach") for m in matched_ops) else "Moderate"
+                    _push(
+                        "Business & Operational Risk",
+                        sev,
+                        item.get("headline") or "Operational Risk Mentioned in Commentary",
+                        item,
+                        f"Identifies a substantive operational/sector risk component ({', '.join(matched_ops[:2])}) distinct from analyst rating commentary.",
+                    )
+                elif sent in {"negative", "mixed"}:
+                    analyst_commentary_notes.append({
+                        "title": str(item.get("headline") or "Analyst / Valuation Commentary").strip(),
+                        "sentiment": sent,
+                        "source_name": item.get("source_name") or "Market Commentary",
+                        "published_at": item.get("published_display") or item.get("published_at") or "Date Unavailable",
+                        "source_url": item.get("source_url") or "",
+                        "note": "External analyst rating, price target, or valuation opinion; excluded from business/sector risk signals.",
+                    })
+
+            # 4. Negative Operational / Corporate / M&A / Leadership Risks
             elif sent in {"negative", "mixed"}:
                 if cat in {"Management and Leadership Changes"}:
                     risk_cat = "Governance & Leadership Risk"
                 elif cat in {"Acquisitions and Mergers"}:
                     risk_cat = "Corporate / M&A Execution Risk"
-                elif cat in {"Analyst Opinions and Price Targets", "Stock-Price Movement and Market Commentary"}:
-                    risk_cat = "Market / Valuation Risk"
                 else:
                     risk_cat = "Business & Operational Risk"
 
-                sev = "High" if any(w in hl_low for w in ("outage", "downgrade", "sell rating", "cut", "missed", "margin crunch", "memory crunch", "chaos")) else "Moderate"
+                sev = "High" if any(w in hl_low for w in ("outage", "missed", "margin crunch", "memory crunch", "chaos", "bankruptcy", "default", "fraud")) else "Moderate"
                 _push(
                     risk_cat,
                     sev,
                     item.get("headline") or "Negative Corporate News",
                     item,
-                    item.get("sentiment_evidence") or f"Negative/mixed {cat.lower()} report identified.",
+                    item.get("sentiment_evidence") or f"Negative {cat.lower()} report identified.",
                 )
 
         # 4. Negative Industry / Peer developments (kept explicitly labeled as Industry/Sector)
@@ -700,14 +731,19 @@ class RiskAnalysisService:
                     f"Negative peer/industry coverage in {sector or 'sector'}: {p_item.get('relevance_reason') or 'Sector headwind'}",
                 )
 
-        # 5. Internal factual news conflicts
+        # 5. Internal verified factual news conflicts (never propagate formatting/insufficient-evidence artifacts)
         conflict_rep = news_report.get("conflicts_and_uncertainties") or {}
-        if conflict_rep.get("conflict_count", 0) > 0:
+        verified_news_conflicts = [
+            c for c in (conflict_rep.get("conflicts") or [])
+            if c.get("conflict_type") != "Insufficient evidence to determine a conflict"
+        ]
+        if verified_news_conflicts:
+            c0 = verified_news_conflicts[0]
             risks.append({
                 "category": "Information Reliability Risk",
                 "severity": "Moderate",
-                "title": f"{conflict_rep['conflict_count']} factual conflict group(s) within news sources",
-                "detail": conflict_rep.get("summary_note") or "Conflicting factual claims across retained reports.",
+                "title": f"{len(verified_news_conflicts)} factual conflict group(s): {c0.get('factual_subject', 'Disputed claim')}",
+                "detail": c0.get("exact_difference") or conflict_rep.get("summary_note") or "Conflicting factual claims across retained reports.",
                 "sentiment": "mixed",
                 "source_name": "News Conflict Detector",
                 "published_at": (news_report.get("meta") or {}).get("generated_at") or "Latest",
@@ -717,17 +753,30 @@ class RiskAnalysisService:
         high_cnt = sum(1 for r in risks if r["severity"] == "High")
         mod_cnt = sum(1 for r in risks if r["severity"] == "Moderate")
         news_ov = (news_report.get("sentiment_overview") or {}).get("overall_sentiment", "Neutral")
-        if high_cnt >= 2 or ("Negative" in str(news_ov) and len(risks) >= 2):
-            risk_level = "High"
-        elif high_cnt >= 1 or mod_cnt >= 1 or "Slightly Negative" in str(news_ov):
+        ov_low = str(news_ov).lower()
+        base_pts = 2.0 if "positive" in ov_low else (11.0 if "negative" in ov_low else 6.0)
+        signal_pts = (high_cnt * 2.0) + (mod_cnt * 1.0)
+        pillar_pts = round(min(15.0, base_pts + signal_pts), 1)
+        pillar_pct = round((pillar_pts / 15.0) * 100.0, 1)
+
+        # Keep pillar label mathematically consistent with the implemented 15-pt rubric (<35% Low, 35-64.9% Moderate, >=65% High)
+        if pillar_pct < 35.0:
+            risk_level = "Low"
+        elif pillar_pct < 65.0:
             risk_level = "Moderate"
         else:
-            risk_level = "Low"
+            risk_level = "High"
 
         if not risks:
-            summary = f"No material negative regulatory, legal, or operational developments were identified in the analyzed news window{f' for {sector}' if sector else ''}."
+            summary = (
+                f"No material negative regulatory, legal, or operational signals identified (+0.0 pts); "
+                f"{news_ov} overall news tone contributes {base_pts:.1f}/15.0 pts ({pillar_pct:.1f}% → {risk_level}; rubric: <35% Low, 35–64.9% Moderate, ≥65% High)."
+            )
         else:
-            summary = f"Identified {len(risks)} sector/business risk signal(s) ({high_cnt} High, {mod_cnt} Moderate) across news and official disclosures."
+            summary = (
+                f"Identified {len(risks)} sector/business risk signal(s) ({high_cnt} High × +2.0, {mod_cnt} Moderate × +1.0 = +{signal_pts:.1f} pts) "
+                f"plus {news_ov} news baseline ({base_pts:.1f} pts) = {pillar_pts:.1f}/15.0 pts ({pillar_pct:.1f}% → {risk_level}; rubric: <35% Low, 35–64.9% Moderate, ≥65% High)."
+            )
 
         return {
             "status": "ready",
@@ -735,6 +784,17 @@ class RiskAnalysisService:
             "sector": sector,
             "industry": industry,
             "news_sentiment_overall": news_ov,
+            "scoring_breakdown": {
+                "base_sentiment_points": base_pts,
+                "high_severity_count": high_cnt,
+                "moderate_severity_count": mod_cnt,
+                "signal_penalty_points": signal_pts,
+                "earned_points": pillar_pts,
+                "max_points": 15.0,
+                "score_percent": pillar_pct,
+                "classification_bands": "Low (<35%), Moderate (35–64.9%), High (≥65%)",
+            },
+            "analyst_commentary_notes": analyst_commentary_notes,
             "risks": risks[:10],
             "summary": summary,
         }
@@ -953,19 +1013,75 @@ class RiskAnalysisService:
                 "Perspective Note: Technical indicators show a current Downward Trend while the recursive ML price model projects modest positive drift; model estimates carry uncertainty and do not override current trend pressure."
             )
 
+        dir_items = [
+            (s["agent"].replace(" Analysis Agent", "").replace(" & Sentiment Agent", ""), s.get("stance"))
+            for s in stances.values()
+            if s.get("stance") in {"positive", "negative"}
+        ]
+        non_dir_items = [
+            (s["agent"].replace(" Analysis Agent", "").replace(" & Sentiment Agent", ""), s.get("stance"))
+            for s in stances.values()
+            if s.get("stance") not in {"positive", "negative"}
+        ]
+        dir_names_list = [name for name, _ in dir_items]
+        dir_vals = [st for _, st in dir_items]
+        non_dir_clause = (
+            "; " + ", ".join(f"{name} is {st.title()}" for name, st in non_dir_items) + " (excluded from directional agreement)"
+            if non_dir_items
+            else ""
+        )
+
         if len(stances) < 2:
+            directional_clause = "Single-agent evaluation only (requires at least 2 agents)"
             summary = "Cross-agent conflict comparison requires at least two completed analytical agents (Fundamental, Technical, or News)."
+            alignment_explanation = "At least two completed agents are needed to evaluate directional agreement."
         elif not conflicts:
-            summary = f"No direct contradictions detected across the {len(stances)} available analytical agents; any mixed or neutral tones reflect distinct time horizons."
+            if len(dir_vals) >= 2 and len(set(dir_vals)) == 1:
+                agreed = dir_vals[0].title()
+                dir_pair_detail = ", ".join(f"{name}: {st.title()}" for name, st in dir_items)
+                directional_clause = f"{len(dir_vals)}/{len(dir_vals)} directional agents ({', '.join(dir_names_list)}) agree ({agreed}){non_dir_clause}"
+                summary = f"No direct contradictions detected across {len(stances)} agents. {directional_clause}."
+                alignment_explanation = (
+                    f"Directional agreement evaluates only agents with a clear Positive or Negative classification ({dir_pair_detail}). "
+                    f"{len(dir_vals)}/{len(dir_vals)} directional agents ({', '.join(dir_names_list)}) agree on {agreed}"
+                    + (f", while {', '.join(f'{n} is classified separately as {st.title()}' for n, st in non_dir_items)} and excluded from directional agreement" if non_dir_items else "")
+                    + " with 0 contradictions. In the risk scorecard, Alignment points measure risk penalties (0.0/10.0 = zero conflict or adverse technical warning penalties)."
+                )
+            elif len(dir_vals) == 1:
+                directional_clause = f"1 directional agent ({dir_items[0][0]}: {dir_items[0][1].title()}){non_dir_clause}"
+                summary = f"No direct contradictions detected across {len(stances)} agents. {directional_clause}."
+                alignment_explanation = (
+                    f"Only {dir_items[0][0]} ({dir_items[0][1].title()}) carries a directional Positive/Negative classification"
+                    + (f"; {', '.join(f'{n} is classified separately as {st.title()}' for n, st in non_dir_items)} and excluded from directional agreement." if non_dir_items else ".")
+                    + " Neutral and Mixed signals do not trigger contradictions."
+                )
+            else:
+                all_sep = ", ".join(f"{n}: {st.title()}" for n, st in non_dir_items)
+                directional_clause = f"0 directional agents ({all_sep}; non-directional signals excluded from directional agreement)"
+                summary = f"No direct contradictions detected across {len(stances)} agents. {directional_clause}."
+                alignment_explanation = (
+                    f"All compared agents carry non-directional classifications ({all_sep}); Neutral and Mixed signals are shown separately and do not trigger cross-agent conflicts."
+                )
         else:
-            summary = f"Detected {len(conflicts)} cross-agent divergence(s) across {', '.join(s['agent'] for s in stances.values())}."
+            all_bits = ", ".join(f"{n}: {st.title()}" for n, st in (dir_items + non_dir_items))
+            directional_clause = f"{len(conflicts)} directional divergence(s) across {', '.join(dir_names_list) or 'compared agents'}{non_dir_clause}"
+            summary = f"Detected {len(conflicts)} cross-agent divergence(s) ({all_bits})."
+            alignment_explanation = (
+                f"Directional stances among {', '.join(dir_names_list)} show {len(conflicts)} opposing Positive vs Negative divergence(s)"
+                + (f", while {', '.join(f'{n} is classified separately as {st.title()}' for n, st in non_dir_items)}" if non_dir_items else "")
+                + ", adding conflict risk penalty points in Pillar 5."
+            )
 
         return {
             "agents_compared": [s["agent"] for s in stances.values()],
             "agent_stances": stances,
+            "directional_agents_included": [f"{n}: {st.title()}" for n, st in dir_items],
+            "non_directional_agents_excluded": [f"{n}: {st.title()}" for n, st in non_dir_items],
+            "directional_agreement_detail": directional_clause,
             "conflict_count": len(conflicts),
             "conflicts": conflicts,
             "perspective_notes": non_conflict_notes,
+            "alignment_explanation": alignment_explanation,
             "summary": summary,
         }
 
@@ -1065,10 +1181,20 @@ class RiskAnalysisService:
                     "reason": ml_sec.get("message") or "Financial health classification unavailable due to missing features.",
                 })
             comp_audit = (fundamental_report.get("data_quality_audit") or {}).get("company_level") or {}
-            if comp_audit.get("missing_values_count", 0) > 0:
+            core_missing = comp_audit.get("missing_core_values_count")
+            eff_missing = core_missing if core_missing is not None else comp_audit.get("missing_values_count", 0)
+            if eff_missing > 0:
                 incomplete_items.append({
                     "source": "Fundamental Statement Completeness",
-                    "reason": f"{comp_audit['missing_values_count']} missing financial metric cell(s) detected.",
+                    "reason": f"{eff_missing} missing core financial statement cell(s) detected.",
+                })
+            if comp_audit.get("missing_optional_count", 0) > 0 or comp_audit.get("missing_metadata_count", 0) > 0:
+                incomplete_items.append({
+                    "source": "Fundamental Optional & Metadata Fields",
+                    "reason": (
+                        f"Optional metrics ({comp_audit.get('missing_optional_count', 0)}) or company metadata/macro fields "
+                        f"({comp_audit.get('missing_metadata_count', 0) + comp_audit.get('missing_macro_count', 0)}) were not supplied by the provider feed."
+                    ),
                 })
 
         # 3. Technical Analysis Agent (Module 4)
@@ -1144,23 +1270,28 @@ class RiskAnalysisService:
         completeness_pct = round((present_pillars / total_pillars) * 100.0, 1)
 
         if not missing_agents and not outdated_items and not incomplete_items:
-            summary_note = "All market, fundamental, technical, and news sources are present and within freshness thresholds."
+            summary_note = (
+                f"Core Pillar Availability: {completeness_pct:.0f}% ({present_pillars}/{total_pillars} pillars); "
+                "all sources satisfy freshness limits and have complete evaluated metrics."
+            )
         else:
             parts = []
             if missing_agents:
-                parts.append(f"{len(missing_agents)} unavailable source(s)")
+                parts.append(f"{len(missing_agents)} unavailable pillar(s)")
             if outdated_items:
                 parts.append(f"{len(outdated_items)} outdated signal(s)")
             if incomplete_items:
-                parts.append(f"{len(incomplete_items)} incomplete coverage note(s)")
+                parts.append(f"{len(incomplete_items)} metric/coverage note(s)")
             summary_note = (
-                f"Data completeness is {completeness_pct:.0f}% ({present_pillars}/{total_pillars} core pillars): "
+                f"Core Pillar Availability is {completeness_pct:.0f}% ({present_pillars}/{total_pillars} pillars), with "
                 + ", ".join(parts)
-                + ". Missing items are never treated as positive or negative risk evidence."
+                + ". Missing or unavailable data is never treated as positive or negative financial risk evidence."
             )
 
         return {
             "completeness_score_percent": completeness_pct,
+            "pillar_availability_percent": completeness_pct,
+            "has_metric_gaps": bool(incomplete_items),
             "present_pillars": present_pillars,
             "total_pillars": total_pillars,
             "available_agents": available_agents,
@@ -1243,29 +1374,56 @@ class RiskAnalysisService:
             neu_conditions.append(
                 f"Persistence of the {conflict_info['conflict_count']} observed cross-agent divergence(s), keeping market signals mixed as fundamental and technical narratives compete."
             )
-        if completeness_info.get("missing_agents") or completeness_info.get("outdated_items"):
+        if completeness_info.get("missing_agents") or completeness_info.get("outdated_items") or completeness_info.get("incomplete_items"):
             neu_conditions.append(
-                "Incomplete or outdated multi-agent coverage leaving key business, financial, or headline catalysts unconfirmed."
+                "Data uncertainty from missing, outdated, or partial analytical coverage leaving selected financial, valuation, or headline factors unverified."
             )
-        neu_conditions.append(
-            f"Sideways price consolidation ({t_trend or 'Mixed Signals'}) while investors await fresh earnings, official exchange disclosures, or sector demand clarity."
-        )
+        t_sig = (technical_report or {}).get("technical_signals") or {}
+        t_fc = (technical_report or {}).get("forecast") or {}
+        t_trend = t_sig.get("overall_trend")
+        t_rsi = t_sig.get("rsi_condition")
+        fc_outlook = t_fc.get("forecast_outlook") if t_fc.get("status") == "ready" else None
+        fc_dir = t_fc.get("expected_direction") if t_fc.get("status") == "ready" else None
+        fc_hz = t_fc.get("horizon") if t_fc.get("status") == "ready" else None
+        fc_clause = f"; {fc_hz}d forecast: {fc_dir or fc_outlook}" if fc_outlook else ""
+        if t_trend == "Downward Trend":
+            neu_conditions.append(
+                f"Stabilization or pause in current Downward Trend pressure{fc_clause} while investors await fresh earnings or official catalysts."
+            )
+        elif t_trend == "Upward Trend":
+            neu_conditions.append(
+                f"Moderation from recent Upward Trend momentum{fc_clause} while awaiting subsequent fundamental or sector confirmation."
+            )
+        else:
+            tech_desc_parts = [t_trend or "Mixed Signals"]
+            if t_sig.get("bullish_count") is not None and t_sig.get("bearish_count") is not None:
+                tech_desc_parts.append(f"{t_sig['bullish_count']} bullish vs {t_sig['bearish_count']} bearish signals")
+            if t_rsi:
+                tech_desc_parts.append(f"RSI: {t_rsi}")
+            if fc_outlook:
+                tech_desc_parts.append(f"{fc_hz}d forecast: {fc_dir or fc_outlook}")
+            neu_conditions.append(
+                f"Technical indicators remain divided ({'; '.join(tech_desc_parts)}) without unified directional conviction; price trajectory stays uncertain until bullish or bearish signals gain follow-through."
+            )
 
         return {
             "note": "Scenarios describe conditional risk pathways supported by existing agent outputs. They are neither target prices nor guaranteed outcomes.",
             "positive_scenario": {
                 "title": "Positive Scenario (Risk Moderation Conditions)",
                 "summary": f"Conditions under which {company_name}'s risk profile could stabilize or outlook strengthen:",
+                "assumptions": "Assumes verified financial strengths hold and no new adverse regulatory or volatility shocks emerge.",
                 "conditions": pos_conditions[:4],
             },
             "negative_scenario": {
                 "title": "Negative Scenario (Downside Risk Escalation)",
                 "summary": f"Conditions under which {company_name} could face heightened downside risk:",
+                "assumptions": "Evaluated from actual observed volatility, drawdowns, verified financial flags, and reported news risks (excluding missing data).",
                 "conditions": neg_conditions[:4],
             },
             "neutral_scenario": {
                 "title": "Neutral Scenario (Mixed / Uncertain Trajectory)",
                 "summary": f"Conditions under which {company_name}'s risk-reward remains balanced or uncertain:",
+                "assumptions": "Reflects competing agent horizons, data/coverage uncertainty, or transitional trend pauses.",
                 "conditions": neu_conditions[:4],
             },
         }
@@ -1440,12 +1598,16 @@ class RiskAnalysisService:
                 "detail": mdd_info.get("explanation") or "Unavailable",
             })
 
-        # Pillar 3: Fundamental Financial Risk (25 pts)
+        # Pillar 3: Fundamental Financial Risk (25 pts) — explicitly exclude synthetic data-quality warnings
         if financial_risks.get("status") == "ready":
             lvl = financial_risks["risk_level"]
             health = financial_risks.get("financial_health_status")
             base = 4.0 if health == "Healthy" else (20.0 if health == "High Risk" else 12.0)
-            extra = sum(3.0 if r["severity"] == "High" else 1.5 for r in (financial_risks.get("risks") or []))
+            material_fin_risks = [
+                r for r in (financial_risks.get("risks") or [])
+                if r.get("key") != "audit_missing" and not r.get("is_data_quality_warning")
+            ]
+            extra = sum(3.0 if r["severity"] == "High" else 1.5 for r in material_fin_risks)
             pts = min(25.0, base + extra)
             earned_pts += pts
             max_pts += 25.0
@@ -1469,10 +1631,14 @@ class RiskAnalysisService:
 
         # Pillar 4: Sector & Business Risk (15 pts)
         if sector_risks.get("status") == "ready":
-            ov_s = str(sector_risks.get("news_sentiment_overall") or "Neutral").lower()
-            base = 2.0 if "positive" in ov_s else (11.0 if "negative" in ov_s else 6.0)
-            extra = sum(2.0 if r["severity"] == "High" else 1.0 for r in (sector_risks.get("risks") or []))
-            pts = min(15.0, base + extra)
+            sb = sector_risks.get("scoring_breakdown") or {}
+            if sb.get("earned_points") is not None:
+                pts = float(sb["earned_points"])
+            else:
+                ov_s = str(sector_risks.get("news_sentiment_overall") or "Neutral").lower()
+                base = 2.0 if "positive" in ov_s else (11.0 if "negative" in ov_s else 6.0)
+                extra = sum(2.0 if r["severity"] == "High" else 1.0 for r in (sector_risks.get("risks") or []))
+                pts = round(min(15.0, base + extra), 1)
             earned_pts += pts
             max_pts += 15.0
             components.append({
@@ -1495,7 +1661,9 @@ class RiskAnalysisService:
 
         # Pillar 5: Cross-Agent Conflict & Technical Warning Penalty (10 pts)
         has_tech = bool(technical_report and not technical_report.get("error"))
-        if has_tech or conflict_info.get("conflict_count", 0) > 0:
+        stances_map = conflict_info.get("agent_stances") or {}
+        dir_stances = [s.get("stance") for s in stances_map.values() if s.get("stance") in {"positive", "negative"}]
+        if has_tech or conflict_info.get("conflict_count", 0) > 0 or len(stances_map) >= 2:
             c_cnt = conflict_info.get("conflict_count", 0)
             t_sig = (technical_report or {}).get("technical_signals") or {}
             t_pen = 0.0
@@ -1506,13 +1674,33 @@ class RiskAnalysisService:
             pts = min(10.0, (c_cnt * 4.0) + t_pen)
             earned_pts += pts
             max_pts += 10.0
+            if pts >= 6.0:
+                align_rating = "Elevated Divergence"
+            elif pts >= 3.0:
+                align_rating = "Moderate Tension"
+            elif len(stances_map) < 2:
+                align_rating = "Single-Agent Technical Only"
+            elif len(dir_stances) >= 2 and len(set(dir_stances)) == 1 and c_cnt == 0:
+                align_rating = "Aligned"
+            else:
+                align_rating = "Neutral / Mixed Alignment"
+            dir_summary = conflict_info.get("directional_agreement_detail") or (
+                f"{len(dir_stances)}/{len(dir_stances)} directional agents agree ({dir_stances[0].title()})"
+                if len(dir_stances) >= 2 and len(set(dir_stances)) == 1 and c_cnt == 0
+                else f"{c_cnt} directional conflict(s) across {len(stances_map)} agent(s)"
+            )
+
             components.append({
                 "pillar": "Cross-Agent Alignment & Technical Conditions",
                 "status": "evaluated",
                 "earned_points": round(pts, 1),
                 "max_points": 10.0,
-                "rating": "Elevated" if pts >= 6.0 else ("Moderate" if pts >= 3.0 else "Low"),
-                "detail": f"{c_cnt} cross-agent conflict(s); Technical trend: {t_sig.get('overall_trend', 'N/A')} (RSI: {t_sig.get('rsi_condition', 'N/A')}).",
+                "rating": align_rating,
+                "detail": (
+                    f"Risk penalty: {round(pts, 1)}/10.0 pts (0/10 = lowest risk: zero contradictions or technical warnings). "
+                    f"{c_cnt} cross-agent conflict(s) across {len(stances_map)} agent(s); {dir_summary}; "
+                    f"Technical trend: {t_sig.get('overall_trend', 'N/A')} (RSI: {t_sig.get('rsi_condition', 'N/A')})."
+                ),
             })
         else:
             components.append({

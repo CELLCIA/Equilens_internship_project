@@ -160,10 +160,12 @@ class FundamentalAnalysisAgent:
         market_data: dict[str, Any] = {
             "current_price": None,
             "currency": None,
+            "financial_currency": None,
             "market_cap": None,
             "trailing_pe": None,
             "forward_pe": None,
             "price_to_book": None,
+            "full_time_employees": None,
             "sector": None,
             "industry": None,
             "description": None,
@@ -198,10 +200,12 @@ class FundamentalAnalysisAgent:
             if info:
                 market_data["current_price"] = market_data["current_price"] or clean_val(info.get("regularMarketPrice") or info.get("currentPrice"))
                 market_data["currency"] = market_data["currency"] or info.get("currency") or "USD"
+                market_data["financial_currency"] = info.get("financialCurrency") or market_data["currency"]
                 market_data["market_cap"] = market_data["market_cap"] or clean_val(info.get("marketCap"))
                 market_data["trailing_pe"] = clean_val(info.get("trailingPE"))
                 market_data["forward_pe"] = clean_val(info.get("forwardPE"))
                 market_data["price_to_book"] = clean_val(info.get("priceToBook"))
+                market_data["full_time_employees"] = info.get("fullTimeEmployees")
                 market_data["sector"] = info.get("sector")
                 market_data["industry"] = info.get("industry")
                 market_data["description"] = info.get("longBusinessSummary") or info.get("description")
@@ -224,21 +228,29 @@ class FundamentalAnalysisAgent:
         market: str,
         records: pd.DataFrame,
         market_data: dict[str, Any],
-        is_dataset: bool
+        is_dataset: bool = False,
+        reporting_basis: str = "annual",
     ) -> dict[str, Any]:
         """Section 1: Company Overview."""
         years = records["Year"].tolist() if not records.empty and "Year" in records.columns else []
         latest_row = records.iloc[-1] if not records.empty else pd.Series(dtype=object)
 
         category = str(latest_row.get("Category", "Diversified")) if not latest_row.empty else (market_data.get("sector") or "General Equities")
-        employees = int(latest_row.get("Number of Employees", 0)) if not latest_row.empty and pd.notna(latest_row.get("Number of Employees")) else None
+        employees = (
+            int(latest_row.get("Number of Employees"))
+            if is_dataset and not latest_row.empty and pd.notna(latest_row.get("Number of Employees"))
+            else (int(market_data["full_time_employees"]) if market_data.get("full_time_employees") else None)
+        )
         inflation = clean_val(latest_row.get("Inflation Rate(in US)")) if not latest_row.empty else None
+        latest_end_date = str(latest_row.get("PeriodEndDate")) if not latest_row.empty and pd.notna(latest_row.get("PeriodEndDate")) else None
+        latest_period_lbl = str(latest_row.get("PeriodLabel") or int(years[-1])) if years else None
 
         source_desc = (
-            "Historical Financial Statements Preprocessed Dataset (2009–2023)"
-            if is_dataset
-            else "Yahoo Finance Annual Financial Statements Feed"
+            "Yahoo Finance Live Quarterly Statements Feed"
+            if reporting_basis == "quarterly"
+            else "Yahoo Finance Live Annual Statements Feed"
         )
+        statement_currency = market_data.get("financial_currency") or market_data.get("currency") or "USD"
 
         return {
             "company_name": company_name or (latest_row.get("Company") if not latest_row.empty else ticker),
@@ -249,29 +261,40 @@ class FundamentalAnalysisAgent:
             "industry": market_data.get("industry") or category,
             "description": market_data.get("description") or f"{company_name} ({ticker}) is an established operating enterprise tracked within the fundamental financial research universe.",
             "data_source": source_desc,
-            "reporting_currency": market_data.get("currency") or "USD",
+            "financial_data_provider": "Yahoo Finance (yfinance)",
+            "reporting_currency": statement_currency,
+            "trading_currency": market_data.get("currency") or statement_currency,
             "historical_years_covered": years,
+            "historical_statement_coverage": f"{years[0]}–{years[-1]} ({len(years)} {reporting_basis} period(s))" if years else "Unavailable",
             "latest_reporting_year": int(years[-1]) if years else None,
+            "latest_period_label": latest_period_lbl,
+            "latest_period_end_date": latest_end_date,
+            "retrieved_at": market_data.get("as_of"),
             "employee_count": employees,
             "inflation_rate_context": f"{inflation:.2f}%" if inflation is not None else "N/A",
-            "market_cap_billions": clean_val(latest_row.get("Market Cap(in B USD)")) if not latest_row.empty else (
-                round(market_data["market_cap"] / 1e9, 2) if market_data.get("market_cap") else None
+            "market_cap_billions": (
+                round(market_data["market_cap"] / 1e9, 2)
+                if market_data.get("market_cap")
+                else clean_val(latest_row.get("Market Cap(in B USD)"))
             ),
         }
 
     # -------------------------------------------------------------------------
     # 2. Revenue and Earnings Analysis
     # -------------------------------------------------------------------------
-    def analyze_revenue_and_earnings(self, records: pd.DataFrame) -> dict[str, Any]:
+    def analyze_revenue_and_earnings(self, records: pd.DataFrame, currency: str = "USD") -> dict[str, Any]:
         """Section 2: Revenue and Earnings Analysis."""
         if records.empty:
             return {"error": "No records available for revenue and earnings analysis."}
 
+        curr = str(currency or "USD").upper()
+        curr_prefix = "$" if curr == "USD" else f"{curr} "
         rows = []
         rev_list = []
         for i, (_, row) in enumerate(records.iterrows()):
             year = int(row["Year"])
             display_period = str(row["PeriodLabel"]) if "PeriodLabel" in records.columns and pd.notna(row.get("PeriodLabel")) and str(row.get("PeriodLabel")) != str(year) else year
+            period_end_date = str(row["PeriodEndDate"]) if "PeriodEndDate" in records.columns and pd.notna(row.get("PeriodEndDate")) else None
             rev = clean_val(row.get("Revenue"))
             gp = clean_val(row.get("Gross Profit"))
             ni = clean_val(row.get("Net Income"))
@@ -291,6 +314,7 @@ class FundamentalAnalysisAgent:
 
             rows.append({
                 "year": display_period,
+                "period_end_date": period_end_date,
                 "revenue": rev,
                 "revenue_yoy_growth_percent": yoy_growth,
                 "gross_profit": gp,
@@ -320,7 +344,7 @@ class FundamentalAnalysisAgent:
             summary = "Revenue figures were unavailable across the retrieved fiscal periods."
         elif len(rows) == 1:
             summary = (
-                f"Only 1 fiscal period ({rows[0]['year']}) is available, showing revenue of ${rev_list[0]:,.1f}M; "
+                f"Only 1 fiscal period ({rows[0]['year']}) is available, showing revenue of {curr_prefix}{rev_list[0]:,.1f}M; "
                 "a multi-year revenue trend requires at least 2 fiscal years."
             )
         else:
@@ -328,28 +352,31 @@ class FundamentalAnalysisAgent:
             last_rev = rev_list[-1]
             summary = (
                 f"Over the recorded period, revenue exhibited a {trend} trajectory, "
-                f"progressing from ${first_rev:,.1f}M in {rows[0]['year']} to ${last_rev:,.1f}M in {rows[-1]['year']}. "
+                f"progressing from {curr_prefix}{first_rev:,.1f}M in {rows[0]['year']} to {curr_prefix}{last_rev:,.1f}M in {rows[-1]['year']}. "
                 f"Latest reported annual revenue growth was {f'{latest_growth:+.2f}%' if latest_growth is not None else 'N/A'}."
             )
 
         return {
             "table": rows,
             "trend": trend,
-            "unit": "USD Millions (except EPS)",
+            "currency": curr,
+            "unit": f"{curr} Millions (except EPS)",
             "summary": summary
         }
 
     # -------------------------------------------------------------------------
     # 3. Profitability Analysis
     # -------------------------------------------------------------------------
-    def analyze_profitability(self, records: pd.DataFrame) -> dict[str, Any]:
+    def analyze_profitability(self, records: pd.DataFrame, currency: str = "USD") -> dict[str, Any]:
         """Section 3: Profitability Analysis."""
         if records.empty:
             return {"error": "No records available for profitability analysis."}
 
+        curr = str(currency or "USD").upper()
         rows = []
         for _, row in records.iterrows():
             year = int(row["Year"])
+            display_period = str(row["PeriodLabel"]) if "PeriodLabel" in records.columns and pd.notna(row.get("PeriodLabel")) and str(row.get("PeriodLabel")) != str(year) else year
             rev = clean_val(row.get("Revenue"))
             gp = clean_val(row.get("Gross Profit"))
             ni = clean_val(row.get("Net Income"))
@@ -364,7 +391,7 @@ class FundamentalAnalysisAgent:
             gpm = round((gp / rev) * 100, 2) if (rev and gp and rev > 0) else None
 
             rows.append({
-                "year": year,
+                "year": display_period,
                 "gross_profit": gp,
                 "gross_profit_margin_percent": gpm,
                 "net_income": ni,
@@ -409,7 +436,9 @@ class FundamentalAnalysisAgent:
         return {
             "table": rows,
             "latest_metrics": latest,
-            "unit": "Percentages (%) and USD Millions",
+            "unit": f"Percentages (%) and {curr} Millions",
+            "roa_definition": "ROA = Net Income / Total Assets (%)",
+            "roi_definition": "ROI = Net Income / Invested Capital (Long-Term Debt + Shareholder Equity, %)",
             "evaluation": " ".join(evaluation)
         }
 
@@ -616,18 +645,63 @@ class FundamentalAnalysisAgent:
     # -------------------------------------------------------------------------
     # 7. Peer Comparison
     # -------------------------------------------------------------------------
-    def analyze_peer_comparison(self, symbol: str, records: pd.DataFrame) -> dict[str, Any]:
-        """Section 7: Peer Comparison across same Category/Sector cohort."""
+    def analyze_peer_comparison(self, symbol: str, records: pd.DataFrame, is_dataset: bool = True) -> dict[str, Any]:
+        """Section 7: Peer Comparison strictly within genuinely comparable same-sector cohorts."""
         if self.df is None or self.df.empty or records.empty:
             return {"status": "unavailable", "message": "Peer dataset not available."}
 
         latest_year = int(records["Year"].max())
         category = str(records["Category"].iloc[0]) if "Category" in records.columns else "Unknown"
 
-        # Filter dataset for same Category
+        # Non-dataset companies retrieved from live Yahoo Finance statements differ in exchange,
+        # currency scale (e.g., INR vs USD), and fiscal calendar from the 2009-2023 US reference dataset.
+        # Never mix unrelated industries (e.g., AIG, BCS, MCD, PCG) into sector benchmarks.
+        if not is_dataset:
+            prow = records.sort_values("Year", ascending=True).iloc[-1]
+            target_row = {
+                "company": str(symbol).upper(),
+                "is_target": True,
+                "year": int(prow["Year"]),
+                "revenue": clean_val(prow.get("Revenue")),
+                "net_profit_margin_percent": clean_val(prow.get("Net Profit Margin")),
+                "roe_percent": clean_val(prow.get("ROE")),
+                "roa_percent": clean_val(prow.get("ROA")),
+                "debt_to_equity_ratio": clean_val(prow.get("Debt/Equity Ratio")),
+                "current_ratio": clean_val(prow.get("Current Ratio")),
+            }
+            metrics = ["revenue", "net_profit_margin_percent", "roe_percent", "roa_percent", "debt_to_equity_ratio", "current_ratio"]
+            return {
+                "status": "unavailable",
+                "comparison_scope": "Peer Comparison Unavailable (Live Provider Company)",
+                "category": category,
+                "comparison_year": latest_year,
+                "peers": [target_row],
+                "benchmarks": {m: None for m in metrics},
+                "commentary": (
+                    f"Peer comparison is unavailable for {symbol.upper()} ({category}): live Yahoo Finance statements "
+                    "cannot be directly averaged against the 12-company historical US dataset (2009–2023 USD) without "
+                    "matching industry sub-sector, currency, and fiscal-year peers."
+                ),
+                "limitation": (
+                    "Comparable same-industry peers are not fetched dynamically for live external equities; "
+                    "unrelated industries from the 12-company dataset are excluded to prevent misleading benchmarks."
+                ),
+            }
+
+        # Filter dataset strictly for same Category (no fallback to mixed unrelated industries)
         cohort = self.df[self.df["Category"] == category].copy()
         if cohort.empty:
-            cohort = self.df.copy()
+            metrics = ["revenue", "net_profit_margin_percent", "roe_percent", "roa_percent", "debt_to_equity_ratio", "current_ratio"]
+            return {
+                "status": "unavailable",
+                "comparison_scope": "Peer Comparison Unavailable",
+                "category": category,
+                "comparison_year": latest_year,
+                "peers": [],
+                "benchmarks": {m: None for m in metrics},
+                "commentary": f"No comparable peers found for the {category} category in the reference dataset.",
+                "limitation": "Unrelated industries are excluded to avoid misleading category averages.",
+            }
 
         # For each company in the category cohort, take its latest available record up to latest_year
         peer_table = []
@@ -682,12 +756,14 @@ class FundamentalAnalysisAgent:
             commentary = f"Target company is the sole designated representative for the {category} sector in this historical cohort; peer benchmark averages are unavailable."
 
         return {
+            "status": "ready" if peers_only else "unavailable",
+            "comparison_scope": f"Industry Peer Comparison ({category})" if peers_only else f"Single-Company Cohort ({category})",
             "category": category,
             "comparison_year": latest_year,
             "peers": peer_table,
             "benchmarks": benchmarks,
             "commentary": commentary,
-            "limitation": "Peer comparisons are generated from the 12-company preprocessed dataset universe."
+            "limitation": "Peer comparisons are generated strictly from matching-category peers in the 12-company preprocessed dataset universe (2009–2023 USD)."
         }
 
     # -------------------------------------------------------------------------
@@ -734,31 +810,48 @@ class FundamentalAnalysisAgent:
                 for cls_name, prob in zip(self.model.classes_, probs):
                     probabilities[str(cls_name)] = round(float(prob), 3)
 
-            # Generate transparent explanation based on Decision Tree split thresholds
+            # Generate exact Decision Tree decision-path rules directly from the trained tree
             explanation_parts = []
-            roa_val = inputs["ROA"]
-            cr_val = inputs["Current Ratio"]
-            de_val = inputs["Debt/Equity Ratio"]
-            cfo_val = inputs["Cash Flow from Operating"]
+            decision_rules: list[dict[str, Any]] = []
+            if hasattr(self.model, "decision_path") and hasattr(self.model, "tree_"):
+                tree_ = self.model.tree_
+                node_indicator = self.model.decision_path(input_df)
+                node_indices = node_indicator.indices[node_indicator.indptr[0] : node_indicator.indptr[1]]
+                for node_id in node_indices:
+                    left_id = int(tree_.children_left[node_id])
+                    right_id = int(tree_.children_right[node_id])
+                    if left_id == right_id:
+                        continue  # leaf node
+                    feat_idx = int(tree_.feature[node_id])
+                    feat_name = str(self.feature_names[feat_idx])
+                    thresh = float(tree_.threshold[node_id])
+                    val = float(inputs[feat_name])
+                    op = "<=" if val <= thresh else ">"
+                    unit = "%" if feat_name in {"Net Profit Margin", "ROE", "ROA"} else ("M" if "Cash Flow" in feat_name else "")
+                    rule_txt = f"{feat_name} ({val:,.2f}{unit}) {op} {thresh:,.2f}{unit}"
+                    decision_rules.append({
+                        "node_id": int(node_id),
+                        "feature": feat_name,
+                        "observed_value": val,
+                        "operator": op,
+                        "threshold": round(thresh, 4),
+                        "rule": rule_txt,
+                    })
+                    explanation_parts.append(rule_txt)
 
-            if roa_val > 4.33:
-                explanation_parts.append(f"ROA of {roa_val:.2f}% exceeds the 4.33% baseline asset return.")
-                if cr_val > 1.00:
-                    explanation_parts.append(f"Current Ratio of {cr_val:.2f} satisfies working capital adequacy (>1.0), yielding a Healthy classification.")
-                else:
-                    explanation_parts.append(f"Current Ratio of {cr_val:.2f} falls below 1.00, introducing working capital tension (Moderate Risk).")
+            if explanation_parts:
+                explanation_text = "Exact Decision Tree split path: " + " -> ".join(explanation_parts) + f" -> Classified as '{prediction}'."
             else:
-                explanation_parts.append(f"ROA of {roa_val:.2f}% indicates capital return below the 4.33% benchmark.")
-                if de_val > 0.98:
-                    explanation_parts.append(f"Debt/Equity ratio ({de_val:.2f}) reflects elevated financial leverage (>0.98).")
-                    if cfo_val <= 34281.26:
-                        explanation_parts.append(f"Operating cash flow (${cfo_val:,.1f}M) is below the $34.3B high-cushion liquidity hurdle, culminating in High Risk.")
-                    else:
-                        explanation_parts.append(f"Strong cash generation ($ {cfo_val:,.1f}M) provides partial counter-balance (Moderate Risk).")
-                else:
-                    explanation_parts.append(f"Conservative Debt/Equity ({de_val:.2f}) mitigates insolvency risks.")
+                explanation_text = f"Decision Tree classified latest period as '{prediction}'."
 
-            explanation_text = " ".join(explanation_parts)
+            prob_pct = round(probabilities.get(prediction, 1.0) * 100.0, 1) if probabilities else None
+            probability_interpretation = (
+                f"Model Class Probability ({prob_pct:.1f}% for '{prediction}') reflects the proportion of training samples "
+                "in the matched Decision Tree leaf node under deterministic rule splits—it does NOT represent 100% real-world "
+                "certainty or guaranteed financial health."
+                if prob_pct is not None
+                else "Class probabilities unavailable from model."
+            )
 
             disclaimer = (
                 "Important Disclaimer: This classification is generated by a Decision Tree model trained on rule-based "
@@ -770,6 +863,8 @@ class FundamentalAnalysisAgent:
                 "status": "success",
                 "predicted_class": prediction,
                 "probabilities": probabilities,
+                "probability_interpretation": probability_interpretation,
+                "decision_path_rules": decision_rules,
                 "input_features": inputs,
                 "explanation": explanation_text,
                 "model_type": "Decision Tree Classifier (scikit-learn)",
@@ -836,12 +931,32 @@ class FundamentalAnalysisAgent:
         target_name = company_symbol or (records["Company"].iloc[0] if "Company" in records.columns else "Company")
 
         # -------------------------------------------------------------
-        # 1. Company-Level: Check for missing/null values in any metric
+        # 1. Company-Level: Check missing values separated by metric category
         # -------------------------------------------------------------
+        core_statement_cols = {
+            "Revenue", "Gross Profit", "Net Income", "EBITDA", "Share Holder Equity",
+            "Cash Flow from Operating", "Cash Flow from Investing", "Cash Flow from Financial Activities",
+            "Current Ratio", "Debt/Equity Ratio", "ROE", "ROA", "Net Profit Margin",
+        }
+        optional_financial_cols = {
+            "Earning Per Share", "ROI", "Free Cash Flow per Share", "Return on Tangible Equity",
+        }
+        metadata_cols = {"Market Cap(in B USD)", "Number of Employees"}
+        macro_cols = {"Inflation Rate(in US)"}
+
         company_missing_details = []
+        missing_breakdown: dict[str, list[dict[str, Any]]] = {
+            "core_statement_metrics": [],
+            "optional_financial_metrics": [],
+            "company_metadata": [],
+            "supplementary_macro_indicators": [],
+        }
+
         for _, row in records.iterrows():
             yr = int(row["Year"]) if "Year" in row and pd.notna(row["Year"]) else None
             for col in records.columns:
+                if col in {"Year", "PeriodLabel", "PeriodOrder", "PeriodEndDate", "Company", "Category"}:
+                    continue
                 val = row[col]
                 is_missing = False
                 if val is None or pd.isna(val):
@@ -851,13 +966,41 @@ class FundamentalAnalysisAgent:
                 elif isinstance(val, (float, int)) and (math.isnan(val) or math.isinf(val)):
                     is_missing = True
 
-                if is_missing:
-                    company_missing_details.append({
-                        "field": col,
-                        "year": yr,
-                        "detail": f"Field '{col}' is missing in fiscal year {yr}."
-                    })
-                    issues.append(f"Field '{col}' is missing in fiscal year {yr}.")
+                if not is_missing:
+                    continue
+
+                if col in macro_cols:
+                    bucket_key = "supplementary_macro_indicators"
+                elif col in metadata_cols:
+                    bucket_key = "company_metadata"
+                elif col in optional_financial_cols:
+                    bucket_key = "optional_financial_metrics"
+                else:
+                    bucket_key = "core_statement_metrics"
+
+                entry = {
+                    "field": col,
+                    "year": yr,
+                    "category": bucket_key,
+                    "detail": f"Field '{col}' is missing in fiscal year {yr}.",
+                }
+                missing_breakdown[bucket_key].append(entry)
+
+                # For live Yahoo Finance feeds, only core financial statement metrics count as missing
+                # statement data; optional/metadata/macro placeholder columns are surfaced separately.
+                if is_dataset or bucket_key == "core_statement_metrics":
+                    company_missing_details.append(entry)
+                    issues.append(entry["detail"])
+
+        for lbl, bkey in [
+            ("Optional financial metrics", "optional_financial_metrics"),
+            ("Company metadata", "company_metadata"),
+            ("Supplementary macroeconomic indicators", "supplementary_macro_indicators"),
+        ]:
+            cnt = len(missing_breakdown[bkey])
+            if cnt > 0 and not is_dataset:
+                fields = sorted({d["field"] for d in missing_breakdown[bkey]})
+                notes.append(f"{lbl} not provided by source feed ({cnt} cell(s)): {', '.join(fields)}.")
 
         # -------------------------------------------------------------
         # 2. Company-Level: Check for negative equity & anomalous debt
@@ -941,6 +1084,18 @@ class FundamentalAnalysisAgent:
             "records_analyzed": len(records),
             "total_data_points": len(records) * len(records.columns),
             "missing_values_count": len(company_missing_details),
+            "missing_core_values_count": len(missing_breakdown["core_statement_metrics"]),
+            "missing_optional_count": len(missing_breakdown["optional_financial_metrics"]),
+            "missing_metadata_count": len(missing_breakdown["company_metadata"]),
+            "missing_macro_count": len(missing_breakdown["supplementary_macro_indicators"]),
+            "missing_breakdown": {
+                k: {
+                    "count": len(v),
+                    "fields": sorted({d["field"] for d in v}),
+                    "details": v,
+                }
+                for k, v in missing_breakdown.items()
+            },
             "missing_values_details": company_missing_details,
             "negative_equity_count": len(negative_equity_details),
             "negative_equity_details": negative_equity_details,
@@ -952,45 +1107,63 @@ class FundamentalAnalysisAgent:
         }
 
         # -------------------------------------------------------------
-        # 6. Dataset-Level Repository Quality (reported separately)
+        # 6. Provider / Source Provenance Audit (reported separately)
         # -------------------------------------------------------------
-        dataset_missing_details = []
-        dataset_nulls_count = 0
-        total_dataset_points = 0
-        dataset_completeness = 100.0
+        if is_dataset:
+            dataset_missing_details = []
+            dataset_nulls_count = 0
+            total_dataset_points = 0
+            dataset_completeness = 100.0
 
-        if self.df is not None and not self.df.empty:
-            total_dataset_points = len(self.df) * len(self.df.columns)
-            dataset_nulls_count = int(self.df.isnull().sum().sum())
-            if total_dataset_points > 0:
-                dataset_completeness = round(((total_dataset_points - dataset_nulls_count) / total_dataset_points) * 100, 2)
+            if self.df is not None and not self.df.empty:
+                total_dataset_points = len(self.df) * len(self.df.columns)
+                dataset_nulls_count = int(self.df.isnull().sum().sum())
+                if total_dataset_points > 0:
+                    dataset_completeness = round(((total_dataset_points - dataset_nulls_count) / total_dataset_points) * 100, 2)
 
-            for _, r in self.df.iterrows():
-                comp = str(r.get("Company", ""))
-                yr = int(r.get("Year", 0)) if pd.notna(r.get("Year")) else 0
-                for col in self.df.columns:
-                    val = r[col]
-                    if val is None or pd.isna(val) or (isinstance(val, str) and val.strip().lower() in ("nan", "null", "none", "n/a", "")):
-                        dataset_missing_details.append({
-                            "company": comp,
-                            "year": yr,
-                            "field": col,
-                            "note": f"{comp} ({yr}): '{col}' is unrecorded (pre-spinoff period)."
-                        })
+                for _, r in self.df.iterrows():
+                    comp = str(r.get("Company", ""))
+                    yr = int(r.get("Year", 0)) if pd.notna(r.get("Year")) else 0
+                    for col in self.df.columns:
+                        val = r[col]
+                        if val is None or pd.isna(val) or (isinstance(val, str) and val.strip().lower() in ("nan", "null", "none", "n/a", "")):
+                            dataset_missing_details.append({
+                                "company": comp,
+                                "year": yr,
+                                "field": col,
+                                "note": f"{comp} ({yr}): '{col}' is unrecorded (pre-spinoff period)."
+                            })
 
-        dataset_level = {
-            "is_dataset_company": is_dataset,
-            "dataset_source": "Financial_Statements_Preprocessed.csv" if is_dataset else "Yahoo Finance Provider Feed",
-            "total_companies": len(self.df["Company"].unique()) if self.df is not None and not self.df.empty else 0,
-            "total_records": len(self.df) if self.df is not None and not self.df.empty else 0,
-            "total_data_points": total_dataset_points,
-            "missing_values_count": dataset_nulls_count,
-            "completeness_percent": dataset_completeness,
-            "quality_rating": "High Dataset Integrity",
-            "missing_values_details": dataset_missing_details,
-            "summary": "Benchmark preprocessed repository covering 12 companies across 2009–2023 with 99.97% completeness (1 missing cell in pre-spinoff PYPL 2014).",
-            "isolation_note": "Dataset-level observations do not impact or alter this company's isolated company-level audit."
-        }
+            dataset_level = {
+                "is_dataset_company": True,
+                "dataset_source": "Financial_Statements_Preprocessed.csv",
+                "total_companies": len(self.df["Company"].unique()) if self.df is not None and not self.df.empty else 0,
+                "total_records": len(self.df) if self.df is not None and not self.df.empty else 0,
+                "total_data_points": total_dataset_points,
+                "missing_values_count": dataset_nulls_count,
+                "completeness_percent": dataset_completeness,
+                "quality_rating": "High Dataset Integrity",
+                "missing_values_details": dataset_missing_details,
+                "summary": "Benchmark preprocessed repository covering 12 companies across 2009–2023 with 99.97% completeness (1 missing cell in pre-spinoff PYPL 2014).",
+                "isolation_note": "Dataset-level observations do not impact or alter this company's isolated company-level audit."
+            }
+        else:
+            dataset_level = {
+                "is_dataset_company": False,
+                "dataset_source": "Yahoo Finance Live Financial Statements",
+                "total_companies": 1,
+                "total_records": len(records),
+                "total_data_points": len(records) * len(records.columns),
+                "missing_values_count": len(company_missing_details),
+                "completeness_percent": None,
+                "quality_rating": "Live Provider Feed",
+                "missing_values_details": [],
+                "summary": (
+                    f"Financial statements, ratios, and ML inference features for {target_name} were retrieved strictly from "
+                    f"Yahoo Finance live statements ({len(records)} period(s) analyzed). Financial_Statements_Preprocessed.csv is reserved strictly for Decision Tree training."
+                ),
+                "isolation_note": "Zero company statements, ratios, peers, or inference inputs were read from the historical training CSV.",
+            }
 
         return {
             "quality_rating": rating,
@@ -1110,8 +1283,9 @@ class FundamentalAnalysisAgent:
             raise ValueError("Stock ticker symbol cannot be empty.")
 
         req_basis = "quarterly" if str(reporting_basis or "").lower() == "quarterly" else "annual"
-        symbol = self.resolve_company_symbol(clean_ticker, company_name)
-        is_dataset = symbol is not None
+        # Training dataset (Financial_Statements_Preprocessed.csv) is strictly reserved for ML model training.
+        # Every researched company retrieves financial statements, ratios, and inference features strictly from live data.
+        is_dataset = False
         live_error: str | None = None
         basis_note: str | None = None
 
@@ -1127,44 +1301,46 @@ class FundamentalAnalysisAgent:
                 live_error = f"Yahoo Finance quarterly statement request failed for '{clean_ticker}' ({type(exc).__name__}): {exc}"
             if records.empty:
                 actual_basis = "annual"
-                basis_note = "Quarterly financial statements were unavailable from the market provider; reverted to Annual statements."
-                if is_dataset:
-                    records = self.get_company_records(symbol)
-                else:
-                    try:
-                        records = self._retrieve_live_financial_records(clean_ticker, market, quarterly=False)
-                    except Exception:
-                        pass
-        else:
-            if is_dataset:
-                records = self.get_company_records(symbol)
-            else:
+                basis_note = "Live quarterly financial statements were unavailable from Yahoo Finance; reverted to live Annual statements."
                 try:
                     records = self._retrieve_live_financial_records(clean_ticker, market, quarterly=False)
                 except LookupError:
                     raise
                 except Exception as exc:
-                    live_error = f"Yahoo Finance provider request failed for '{clean_ticker}' ({type(exc).__name__}): {exc}"
+                    live_error = f"Yahoo Finance live financial statement request failed for '{clean_ticker}' ({type(exc).__name__}): {exc}"
+        else:
+            try:
+                records = self._retrieve_live_financial_records(clean_ticker, market, quarterly=False)
+            except LookupError:
+                raise
+            except Exception as exc:
+                live_error = f"Yahoo Finance live financial statement request failed for '{clean_ticker}' ({type(exc).__name__}): {exc}"
 
         if records.empty:
             if live_error:
-                raise ValueError(live_error)
+                raise ValueError(
+                    f"Live financial data is unavailable for '{company_name or clean_ticker}' ({clean_ticker}) on {market}: {live_error}. "
+                    "Training-dataset fallback is disabled; revenue, profitability, ratio, and ML inference sections cannot be calculated."
+                )
             raise ValueError(
-                f"Financial statements are unavailable for '{company_name or clean_ticker}' ({clean_ticker}) on {market}. "
-                f"The company is not present in the local preprocessed dataset and live provider statements were empty."
+                f"Live financial statements are unavailable for '{company_name or clean_ticker}' ({clean_ticker}) on {market}. "
+                "Yahoo Finance returned empty financial statements, and historical training-dataset fallback is disabled."
             )
 
         # Retrieve external real-time market data
         market_data = self._fetch_external_market_data(clean_ticker, market)
 
         # 1. Company Overview
-        sec1_overview = self.analyze_company_overview(company_name, clean_ticker, market, records, market_data, is_dataset)
+        sec1_overview = self.analyze_company_overview(
+            company_name, clean_ticker, market, records, market_data, is_dataset=False, reporting_basis=actual_basis
+        )
+        rep_curr = sec1_overview.get("reporting_currency", "USD")
 
         # 2. Revenue and Earnings Analysis
-        sec2_revenue = self.analyze_revenue_and_earnings(records)
+        sec2_revenue = self.analyze_revenue_and_earnings(records, currency=rep_curr)
 
         # 3. Profitability Analysis
-        sec3_profitability = self.analyze_profitability(records)
+        sec3_profitability = self.analyze_profitability(records, currency=rep_curr)
 
         # 4. Debt and Financial Stability
         sec4_stability = self.analyze_debt_and_stability(records)
@@ -1175,23 +1351,30 @@ class FundamentalAnalysisAgent:
         # 6. Historical Financial Performance
         sec6_historical = self.analyze_historical_performance(records)
 
-        # 7. Peer Comparison
-        target_sym = symbol or clean_ticker
-        sec7_peers = self.analyze_peer_comparison(target_sym, records)
+        # 7. Peer Comparison (live equities never use mixed-industry CSV peers)
+        target_sym = clean_ticker
+        sec7_peers = self.analyze_peer_comparison(target_sym, records, is_dataset=False)
 
-        # 8. ML-Based Financial Health Classification
+        # 8. ML-Based Financial Health Classification using strictly live-calculated features
         latest_row = records.iloc[-1]
+        latest_period_label = str(latest_row.get("PeriodLabel") or int(records["Year"].max())) if not records.empty else None
+        latest_period_end_date = str(latest_row.get("PeriodEndDate")) if not records.empty and pd.notna(latest_row.get("PeriodEndDate")) else None
+
         sec8_ml = self.predict_financial_health(latest_row)
         import sklearn
         if isinstance(sec8_ml, dict):
             sec8_ml["model_version"] = f"scikit-learn {sklearn.__version__}"
+            sec8_ml["features_source"] = "Live Yahoo Finance Financial Statements"
+            sec8_ml["live_features_calculated"] = bool(sec8_ml.get("status") == "success")
+            sec8_ml["reporting_period_used"] = latest_period_label
+            sec8_ml["period_end_date_used"] = latest_period_end_date
             sec8_ml["evaluation_methodology"] = (
-                "Deterministic Decision Tree trained on rule-derived threshold labels across the 12-company historical repository; "
-                "not evaluated against an independent external default/bankruptcy label set."
+                "Existing Decision Tree model trained on the historical training corpus (Financial_Statements_Preprocessed.csv), "
+                "applied strictly to inference features computed from live Yahoo Finance financial statements."
             )
 
         # 9. Missing and Inconsistent Data Audit
-        sec9_quality = self.detect_missing_and_inconsistent_data(records, market_data, target_sym, is_dataset)
+        sec9_quality = self.detect_missing_and_inconsistent_data(records, market_data, target_sym, is_dataset=False)
 
         # 10. Overall Fundamental Assessment
         sec10_assessment = self.generate_overall_assessment(
@@ -1206,10 +1389,12 @@ class FundamentalAnalysisAgent:
 
         from datetime import datetime, timezone
         source_label = (
-            "Yahoo Finance Quarterly Statements"
+            "Yahoo Finance Live Quarterly Statements"
             if actual_basis == "quarterly"
-            else ("Financial_Statements_Preprocessed.csv" if is_dataset else "Yahoo Finance Annual Statements")
+            else "Yahoo Finance Live Annual Statements"
         )
+        years_list = records["Year"].tolist() if not records.empty and "Year" in records.columns else []
+        cov_label = f"{years_list[0]}–{years_list[-1]} ({len(years_list)} {actual_basis} period(s))" if years_list else "Unavailable"
         report = {
             "meta": {
                 "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1221,12 +1406,17 @@ class FundamentalAnalysisAgent:
                 "reporting_basis": actual_basis,
                 "basis_note": basis_note,
                 "dataset_source": source_label,
-                "is_dataset_company": (is_dataset and actual_basis == "annual"),
+                "financial_data_provider": "Yahoo Finance (yfinance)",
+                "training_dataset_usage": "Used exclusively for Decision Tree training; never used for company statements, ratios, peers, or inference inputs.",
+                "is_dataset_company": False,
                 "latest_financial_year": int(records["Year"].max()) if not records.empty else None,
-                "latest_period_label": str(records.iloc[-1].get("PeriodLabel") or int(records["Year"].max())) if not records.empty else None,
+                "latest_period_label": latest_period_label,
+                "latest_period_end_date": latest_period_end_date,
+                "historical_statement_coverage": cov_label,
                 "fiscal_years_analyzed": len(records),
                 "reporting_currency": sec1_overview.get("reporting_currency", "USD"),
                 "retrieved_at": market_data.get("as_of"),
+                "ml_live_features_calculated": bool(sec8_ml.get("status") == "success"),
             },
             "company_overview": sec1_overview,
             "revenue_and_earnings": sec2_revenue,
@@ -1346,6 +1536,7 @@ class FundamentalAnalysisAgent:
             equity = get_fval(bs, ["Stockholders Equity", "Total Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"], c_bs)
             tot_assets = get_fval(bs, ["Total Assets"], c_bs)
             tot_debt = get_fval(bs, ["Total Debt", "Long Term Debt And Capital Lease Obligation", "Long Term Debt"], c_bs)
+            lt_debt = get_fval(bs, ["Long Term Debt And Capital Lease Obligation", "Long Term Debt", "Total Debt"], c_bs)
             cur_assets = get_fval(bs, ["Current Assets"], c_bs)
             cur_liab = get_fval(bs, ["Current Liabilities"], c_bs)
 
@@ -1371,13 +1562,19 @@ class FundamentalAnalysisAgent:
             npm = round((ni / rev) * 100, 4) if (rev is not None and ni is not None and rev != 0) else None
             roe = round((ni / equity) * 100, 4) if (equity is not None and ni is not None and equity > 0) else None
             roa = round((ni / tot_assets) * 100, 4) if (tot_assets is not None and ni is not None and tot_assets > 0) else None
+            invested_cap = (equity + (lt_debt or 0.0)) if (equity is not None and lt_debt is not None) else None
+            roi = round((ni / invested_cap) * 100, 4) if (ni is not None and invested_cap is not None and invested_cap > 0) else None
             cr = round(cur_assets / cur_liab, 4) if (cur_assets is not None and cur_liab is not None and cur_liab > 0) else None
             de = round(tot_debt / equity, 4) if (tot_debt is not None and equity is not None and equity != 0) else None
+
+            col_ref = c_inc if c_inc is not None else (c_bs if c_bs is not None else c_cf)
+            period_end_date = col_ref.strftime("%Y-%m-%d") if hasattr(col_ref, "strftime") else (str(col_ref)[:10] if col_ref is not None else None)
 
             rows.append({
                 "Year": yr,
                 "PeriodLabel": f"{yr} Q{qtr}" if quarterly else str(yr),
                 "PeriodOrder": (yr * 10 + qtr) if quarterly else yr,
+                "PeriodEndDate": period_end_date,
                 "Company": clean,
                 "Category": sector_label,
                 "Market Cap(in B USD)": None,
@@ -1394,7 +1591,7 @@ class FundamentalAnalysisAgent:
                 "Debt/Equity Ratio": de,
                 "ROE": roe,
                 "ROA": roa,
-                "ROI": roa,
+                "ROI": roi,
                 "Net Profit Margin": npm,
                 "Free Cash Flow per Share": None,
                 "Return on Tangible Equity": roe,
