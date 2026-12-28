@@ -92,6 +92,65 @@ def _normalize_signal_strength(strength: Any) -> Any:
     return strength
 
 
+def _is_headline_only_item(item: dict[str, Any]) -> bool:
+    """Return True when an item lacks retrieved body/summary text beyond its headline."""
+    return bool(item.get("headline_only")) or str(item.get("evidence_level") or "").lower() == "headline_only"
+
+
+def _compute_evidence_breakdowns(
+    official_items: list[dict[str, Any]],
+    news_items: list[dict[str, Any]],
+) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """Compute separated official/secondary breakdowns and a reconciled overall breakdown without double counting."""
+    official_evidence_counts = {
+        "complete_text": sum(
+            1
+            for x in official_items
+            if not _is_headline_only_item(x)
+            and "complete" in str(x.get("evidence_completeness") or "").lower()
+        ),
+        "summary_or_metadata_only": sum(
+            1
+            for x in official_items
+            if not _is_headline_only_item(x)
+            and "complete" not in str(x.get("evidence_completeness") or "").lower()
+        ),
+        "headline_only": sum(1 for x in official_items if _is_headline_only_item(x)),
+        "total": len(official_items),
+    }
+    secondary_news_evidence_counts = {
+        "full_article": sum(
+            1 for x in news_items if not _is_headline_only_item(x) and x.get("evidence_level") == "full_article"
+        ),
+        "snippet": sum(
+            1 for x in news_items if not _is_headline_only_item(x) and x.get("evidence_level") == "snippet"
+        ),
+        "headline_only": sum(1 for x in news_items if _is_headline_only_item(x)),
+        "total": len(news_items),
+    }
+    all_items = official_items + news_items
+    evidence_counts = {
+        "official_regulatory_filing": sum(
+            1
+            for x in all_items
+            if not _is_headline_only_item(x)
+            and x.get("evidence_level") in {"official_regulatory_filing", "official_filing"}
+        ),
+        "official_announcement": sum(
+            1
+            for x in all_items
+            if not _is_headline_only_item(x)
+            and x.get("evidence_level") == "official_announcement"
+        ),
+        "full_article": secondary_news_evidence_counts["full_article"],
+        "snippet": secondary_news_evidence_counts["snippet"],
+        "headline_only": (
+            official_evidence_counts["headline_only"] + secondary_news_evidence_counts["headline_only"]
+        ),
+    }
+    return official_evidence_counts, secondary_news_evidence_counts, evidence_counts
+
+
 def normalize_news_report_sentiment(report: dict[str, Any]) -> dict[str, Any]:
     """Safely upgrade any older stored News report containing Mixed/Slightly labels to 3 categories."""
     if not isinstance(report, dict):
@@ -148,27 +207,32 @@ def normalize_news_report_sentiment(report: dict[str, Any]) -> dict[str, Any]:
     ov["financial_news_sentiment"] = fin_dim
     ov["market_investor_sentiment"] = mkt_dim
     ov["official_announcement_sentiment"] = off_dim
-    ov.setdefault("official_evidence_breakdown", {
-        "complete_text": sum(1 for x in official_items if "complete" in str(x.get("evidence_completeness") or "").lower()),
-        "summary_or_metadata_only": sum(
-            1 for x in official_items
-            if not x.get("headline_only") and "complete" not in str(x.get("evidence_completeness") or "").lower()
-        ),
-        "headline_only": sum(1 for x in official_items if x.get("headline_only") or x.get("evidence_level") == "headline_only"),
-        "total": len(official_items),
-    })
-    ov.setdefault("secondary_news_evidence_breakdown", {
-        "full_article": sum(1 for x in news_items if x.get("evidence_level") == "full_article"),
-        "snippet": sum(1 for x in news_items if x.get("evidence_level") == "snippet"),
-        "headline_only": sum(1 for x in news_items if x.get("evidence_level") == "headline_only"),
-        "total": len(news_items),
-    })
+    off_ev_comp, sec_ev_comp, overall_ev_comp = _compute_evidence_breakdowns(official_items, news_items)
+    ov.setdefault("official_evidence_breakdown", off_ev_comp)
+    ov.setdefault("secondary_news_evidence_breakdown", sec_ev_comp)
+
+    expected_hl = off_ev_comp["headline_only"] + sec_ev_comp["headline_only"]
+    eb = ov.get("evidence_breakdown")
+    if company_items and isinstance(eb, dict) and eb.get("headline_only") != expected_hl:
+        ov["official_evidence_breakdown"] = off_ev_comp
+        ov["secondary_news_evidence_breakdown"] = sec_ev_comp
+        ov["evidence_breakdown"] = overall_ev_comp
+        if isinstance(conflicts_sec, dict) and isinstance(conflicts_sec.get("uncertainties"), list):
+            for unc in conflicts_sec["uncertainties"]:
+                if isinstance(unc, dict) and unc.get("uncertainty_type") == "Headline-Only Evidence" and isinstance(unc.get("reason"), str):
+                    unc["reason"] = re.sub(
+                        r"^\d+(?=\s+of\s+\d+\s+retained item\(s\)\s+provided only headlines)",
+                        str(expected_hl),
+                        unc["reason"],
+                    )
 
     exec_sum = str(ov.get("executive_summary") or "")
     if exec_sum:
         exec_sum = re.sub(r",\s*\d+(?:\.\d+)?%\s*mixed\b", "", exec_sum, flags=re.I)
         exec_sum = re.sub(r"^(?:Mixed|Slightly\s+Positive|Slightly\s+Negative)\b", overall_b["overall_sentiment"], exec_sum)
         exec_sum = re.sub(r"\b(?:Mixed|Slightly\s+Positive)\b(?=\s*\(\d+\s*items)", "Neutral", exec_sum)
+        if company_items:
+            exec_sum = re.sub(r"\b\d+\s+headline-only item\(s\)", f"{expected_hl} headline-only item(s)", exec_sum)
         ov["executive_summary"] = exec_sum
 
     return out
@@ -3428,7 +3492,7 @@ class NewsSentimentService:
                         f"Uses tentative/early-stage phrasing ({', '.join(matched_spec[:2])}); final terms, scope, or completion remain unconfirmed."
                     ),
                 })
-            if item.get("evidence_level") == "headline_only":
+            if _is_headline_only_item(item):
                 headline_only_cnt += 1
             if item.get("url_missing"):
                 missing_url_cnt += 1
@@ -3769,44 +3833,10 @@ class NewsSentimentService:
         unique_event_count = len(underlying_events)
         independent_source_count = len(all_distinct_sources)
 
-        official_evidence_counts = {
-            "complete_text": sum(
-                1 for x in official_announcements
-                if "complete" in str(x.get("evidence_completeness") or "").lower()
-            ),
-            "summary_or_metadata_only": sum(
-                1 for x in official_announcements
-                if not x.get("headline_only") and "complete" not in str(x.get("evidence_completeness") or "").lower()
-            ),
-            "headline_only": sum(
-                1 for x in official_announcements if x.get("headline_only") or x.get("evidence_level") == "headline_only"
-            ),
-            "total": len(official_announcements),
-        }
-        secondary_news_evidence_counts = {
-            "full_article": sum(1 for x in news_articles if x.get("evidence_level") == "full_article"),
-            "snippet": sum(1 for x in news_articles if x.get("evidence_level") == "snippet"),
-            "headline_only": sum(1 for x in news_articles if x.get("evidence_level") == "headline_only"),
-            "total": len(news_articles),
-        }
-        evidence_counts = {
-            "official_regulatory_filing": sum(
-                1 for x in company_specific_items
-                if x.get("evidence_level") in {"official_regulatory_filing", "official_filing"}
-            ),
-            "official_announcement": sum(
-                1 for x in company_specific_items if x.get("evidence_level") == "official_announcement"
-            ),
-            "full_article": sum(
-                1 for x in company_specific_items if x.get("evidence_level") == "full_article"
-            ),
-            "snippet": sum(
-                1 for x in company_specific_items if x.get("evidence_level") == "snippet"
-            ),
-            "headline_only": sum(
-                1 for x in company_specific_items if x.get("evidence_level") == "headline_only"
-            ),
-        }
+        official_evidence_counts, secondary_news_evidence_counts, evidence_counts = _compute_evidence_breakdowns(
+            official_announcements,
+            news_articles,
+        )
 
         commentary_cats = {"Analyst Opinions and Price Targets", "Stock-Price Movement and Market Commentary"}
         fin_news_items = [x for x in news_articles if x.get("source_type") == "Secondary Financial News"]

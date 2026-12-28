@@ -2698,3 +2698,160 @@ def test_tcs_newsroom_site_search_admits_verified_domain_and_rejects_third_party
         "item_type": "news",
     }
     assert determine_source_type(third_party, official_domain="tcs.com") == "Secondary Financial News"
+
+
+def test_overall_headline_only_count_reconciles_official_exchange_and_secondary_items():
+    from app.services.news_sentiment import normalize_news_report_sentiment
+
+    svc = NewsSentimentService()
+    fixed_now = datetime(2026, 12, 28, 15, 0, tzinfo=timezone.utc)
+    dt = fixed_now - timedelta(days=1)
+
+    raw_items = [
+        # 1. Official Stock Exchange filing with no body text -> headline_only=True despite official source
+        {
+            "headline": "Infosys Limited has informed the Exchange regarding Regulation 30 update",
+            "description": "",
+            "source_name": "NSE India Official",
+            "source_url": "https://nsearchives.nseindia.com/corporate/INFY_reg30_empty.pdf",
+            "published_dt": dt,
+            "item_type": "official_announcement",
+            "disclosure_origin": "exchange_filing",
+            "exchange_disclosure_kind": "Routine Exchange Announcement",
+            "filing_type": "Updates",
+            "has_extracted_body": False,
+            "origin_feed": "NSE Corporate Announcements",
+        },
+        # 2. Official Newsroom headline-only release
+        {
+            "headline": "Infosys Launches Sovereign Enterprise AI Suite",
+            "description": "",
+            "source_name": "Company Newsroom / Official IR",
+            "source_url": "https://www.infosys.com/newsroom/ai-suite.html",
+            "published_dt": dt - timedelta(hours=2),
+            "item_type": "official_announcement",
+            "disclosure_origin": "company_press_release",
+            "origin_feed": "Company Newsroom / Official IR",
+        },
+        # 3. Duplicate URL/title of the Newsroom item (must be deduplicated, never double-counted)
+        {
+            "headline": "Infosys Launches Sovereign Enterprise AI Suite",
+            "description": "",
+            "source_name": "Company Newsroom / Official IR",
+            "source_url": "https://www.infosys.com/newsroom/ai-suite.html",
+            "published_dt": dt - timedelta(hours=2),
+            "item_type": "official_announcement",
+            "disclosure_origin": "company_press_release",
+            "origin_feed": "Company Newsroom / Official IR",
+        },
+        # 4. Official Stock Exchange filing WITH metadata summary (NOT headline-only)
+        {
+            "headline": "Infosys Announces Board Meeting Schedule for Q3 Results",
+            "description": "Infosys Limited informed the Exchange that the Board of Directors will meet on January 14 to approve Q3 financial results.",
+            "source_name": "NSE India Official",
+            "source_url": "https://nsearchives.nseindia.com/corporate/INFY_board.pdf",
+            "published_dt": dt - timedelta(hours=4),
+            "item_type": "official_announcement",
+            "disclosure_origin": "exchange_filing",
+            "exchange_disclosure_kind": "Statutory / Regulatory Filing",
+            "filing_type": "Financial Results",
+            "has_extracted_body": False,
+            "origin_feed": "NSE Corporate Announcements",
+        },
+        # 5. Secondary news headline-only item
+        {
+            "headline": "Infosys Shares Gain Ahead of Q3 Earnings Preview",
+            "description": "",
+            "source_name": "MarketWatch",
+            "source_url": "https://marketwatch.example.com/infy-preview",
+            "published_dt": dt - timedelta(hours=5),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+        # 6. Secondary news snippet item (NOT headline-only)
+        {
+            "headline": "Infosys Expands Nordics Banking Cloud Modernization Deal",
+            "description": "Infosys confirmed a multi-year cloud transformation engagement with Nordic banking partners.",
+            "source_name": "Reuters",
+            "source_url": "https://reuters.example.com/infy-nordic",
+            "published_dt": dt - timedelta(hours=6),
+            "item_type": "news",
+            "origin_feed": "Yahoo Finance Search",
+        },
+    ]
+
+    with (
+        patch.object(
+            svc,
+            "resolve_company_identity",
+            return_value={
+                "ticker": "INFY",
+                "provider_symbol": "INFY.NS",
+                "company_name": "Infosys Limited",
+                "market": "NSE",
+                "exchange": "NSI",
+                "sector": "Information Technology",
+                "website": "https://www.infosys.com",
+                "ir_website": None,
+                "is_indian": True,
+            },
+        ),
+        patch.object(
+            svc,
+            "fetch_company_news_and_announcements",
+            return_value={
+                "retrieved_at": fixed_now.isoformat(),
+                "raw_items": raw_items,
+                "source_diagnostics": [
+                    {"source": "NSE Corporate Announcements", "category": "official_announcement", "status": "success_with_results", "raw_retrieved_count": 2, "retained_count": 0, "message": "Fetched"},
+                    {"source": "Company Newsroom / Official IR", "category": "official_announcement", "status": "success_with_results", "raw_retrieved_count": 2, "retained_count": 0, "message": "Fetched"},
+                    {"source": "Yahoo Finance Search", "category": "financial_news", "status": "success_with_results", "raw_retrieved_count": 2, "retained_count": 0, "message": "Fetched"},
+                ],
+            },
+        ),
+    ):
+        report = svc.analyze_stock("INFY", market="NSE", days_back=30, use_cache=False, reference_now=fixed_now)
+
+    so = report["sentiment_overview"]
+    off_eb = so["official_evidence_breakdown"]
+    sec_eb = so["secondary_news_evidence_breakdown"]
+    eb = so["evidence_breakdown"]
+
+    # 3 official (2 headline-only + 1 summary/metadata), 2 secondary (1 headline-only + 1 snippet) -> 3 total headline-only
+    assert off_eb == {"complete_text": 0, "summary_or_metadata_only": 1, "headline_only": 2, "total": 3}
+    assert sec_eb == {"full_article": 0, "snippet": 1, "headline_only": 1, "total": 2}
+    assert eb["headline_only"] == off_eb["headline_only"] + sec_eb["headline_only"] == 3
+    assert sum(eb.values()) == so["retained_article_count"] == 5
+    assert "3 headline-only item(s)" in so["executive_summary"]
+    hl_un = [u for u in report["conflicts_and_uncertainties"]["uncertainties"] if u["uncertainty_type"] == "Headline-Only Evidence"]
+    assert hl_un and "3 of 5 retained item(s)" in hl_un[0]["reason"]
+
+    # Regression check matching the 28 Dec INFY shape (25 retained: 17 official incl. 11 headline-only, 8 secondary incl. 7 headline-only)
+    legacy_payload = {
+        "official_announcements": (
+            [{"headline": f"Off HL {i}", "headline_only": True, "evidence_level": "headline_only", "evidence_completeness": "Headline Only", "sentiment": "neutral"} for i in range(10)]
+            + [{"headline": "Exch HL 11", "headline_only": True, "evidence_level": "official_announcement", "evidence_completeness": "Headline Only (Attachment Not Retrieved)", "sentiment": "neutral"}]
+            + [{"headline": f"Off Sum {i}", "headline_only": False, "evidence_level": "official_announcement", "evidence_completeness": "Filing Metadata / Summary Only", "sentiment": "neutral"} for i in range(6)]
+        ),
+        "news_articles": (
+            [{"headline": f"News HL {i}", "headline_only": True, "evidence_level": "headline_only", "evidence_completeness": "Headline Only", "sentiment": "neutral"} for i in range(7)]
+            + [{"headline": "News Snip 1", "headline_only": False, "evidence_level": "snippet", "evidence_completeness": "Partial Article / Snippet", "sentiment": "positive"}]
+        ),
+        "sentiment_overview": {
+            "official_evidence_breakdown": {"complete_text": 0, "summary_or_metadata_only": 6, "headline_only": 11, "total": 17},
+            "secondary_news_evidence_breakdown": {"full_article": 0, "snippet": 1, "headline_only": 7, "total": 8},
+            "evidence_breakdown": {"official_regulatory_filing": 0, "official_announcement": 7, "full_article": 0, "snippet": 1, "headline_only": 17},
+            "executive_summary": "Neutral all-source overall sentiment based on 25 verified company-specific item(s). Distribution: 4.0% positive, 96.0% neutral, 0.0% negative (net sentiment score: +0.04; 17 headline-only item(s)).",
+        },
+        "conflicts_and_uncertainties": {
+            "uncertainties": [{"uncertainty_type": "Headline-Only Evidence", "reason": "17 of 25 retained item(s) provided only headlines without full article text."}],
+        },
+    }
+    normalized = normalize_news_report_sentiment(legacy_payload)
+    n_so = normalized["sentiment_overview"]
+    assert n_so["official_evidence_breakdown"]["headline_only"] == 11
+    assert n_so["secondary_news_evidence_breakdown"]["headline_only"] == 7
+    assert n_so["evidence_breakdown"]["headline_only"] == 18
+    assert sum(n_so["evidence_breakdown"].values()) == 25
+    assert "18 headline-only item(s)" in n_so["executive_summary"]
+    assert "18 of 25 retained item(s)" in normalized["conflicts_and_uncertainties"]["uncertainties"][0]["reason"]
