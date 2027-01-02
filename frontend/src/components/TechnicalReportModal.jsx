@@ -26,6 +26,231 @@ import {
   YAxis,
 } from 'recharts';
 
+const IST_TIMEZONE = 'Asia/Kolkata';
+const MS_PER_DAY = 86400000;
+
+export function getKolkataTodayIso(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: IST_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now);
+  const byType = {};
+  for (const part of parts) {
+    byType[part.type] = part.value;
+  }
+  return `${byType.year}-${byType.month}-${byType.day}`;
+}
+
+export function parseIsoDateDayNum(isoStr) {
+  if (!isoStr || typeof isoStr !== 'string') return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoStr.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return Math.floor(Date.UTC(year, month - 1, day) / MS_PER_DAY);
+}
+
+export function formatDayNumLabel(dayNum) {
+  if (dayNum == null || Number.isNaN(dayNum)) return '';
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'UTC',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  }).format(new Date(dayNum * MS_PER_DAY));
+}
+
+export function buildForecastPriceChartModel({
+  rawCombined = [],
+  priceWindowMode = 'period',
+  hasForecast = false,
+  todayIso = getKolkataTodayIso(),
+}) {
+  const todayDayNum = parseIsoDateDayNum(todayIso);
+  const todayFormatted = formatDayNumLabel(todayDayNum) || todayIso;
+
+  const actualPts = rawCombined.filter((pt) => pt.segment === 'Actual');
+  const rawPredPts = hasForecast ? rawCombined.filter((pt) => pt.segment === 'Predicted') : [];
+  // Only dates strictly after TODAY (Asia/Kolkata) are valid future predictions on the chart
+  const predPts =
+    todayDayNum != null
+      ? rawPredPts.filter((pt) => {
+          const dNum = parseIsoDateDayNum(pt.date);
+          return dNum != null && dNum > todayDayNum;
+        })
+      : rawPredPts;
+
+  let barsToShow = actualPts.length;
+  if (priceWindowMode === '1m') {
+    barsToShow = 22;
+  } else if (priceWindowMode === '3m') {
+    barsToShow = 65;
+  } else if (priceWindowMode === '6m') {
+    barsToShow = 130;
+  }
+
+  const slicedActual = actualPts.slice(-barsToShow);
+  const hasPred = hasForecast && predPts.length > 0 && slicedActual.length > 0;
+
+  if (!slicedActual.length) {
+    return {
+      priceChartData: [],
+      formatPriceTick: () => '',
+      priceTicks: [0, 25, 50, 75, 100],
+      todayX: 50,
+      todayFormatted,
+      shadeRange: null,
+      hasPred: false,
+    };
+  }
+
+  const actStartDay = parseIsoDateDayNum(slicedActual[0].date);
+  const actEndDay = parseIsoDateDayNum(slicedActual[slicedActual.length - 1].date);
+  const predDayNums = predPts.map((pt) => parseIsoDateDayNum(pt.date)).filter((d) => d != null);
+  const predStartDay = predDayNums.length ? Math.min(...predDayNums) : null;
+  const predEndDay = predDayNums.length ? Math.max(...predDayNums) : null;
+
+  const rightEndDay = Math.max(actEndDay ?? 0, todayDayNum ?? 0, predEndDay ?? 0);
+  const hasRightSpan = actEndDay != null && rightEndDay > actEndDay;
+
+  let histEndX = 100;
+  if (hasPred) {
+    histEndX = 50;
+  } else if (hasRightSpan) {
+    histEndX = 82;
+  }
+
+  const xForRightDay = (dayNum) => {
+    if (!hasRightSpan || actEndDay == null || dayNum == null) return histEndX;
+    const clamped = Math.max(actEndDay, Math.min(rightEndDay, dayNum));
+    const x = histEndX + ((clamped - actEndDay) / (rightEndDay - actEndDay)) * (100 - histEndX);
+    return Number(x.toFixed(3));
+  };
+
+  const actMapped = slicedActual.map((pt, idx) => {
+    const xPos = slicedActual.length === 1 ? histEndX : (idx / (slicedActual.length - 1)) * histEndX;
+    return {
+      ...pt,
+      xPos: Number(xPos.toFixed(3)),
+      // Keep forecast series strictly separated: never start the forecast line on a historical observation
+      forecast_price: null,
+    };
+  });
+
+  const predMapped = hasPred
+    ? predPts.map((pt, idx) => {
+        const dNum = parseIsoDateDayNum(pt.date);
+        const xPos =
+          dNum != null && hasRightSpan
+            ? xForRightDay(dNum)
+            : histEndX + ((idx + 1) / predPts.length) * (100 - histEndX);
+        return {
+          ...pt,
+          actual_price: null,
+          xPos: Number(xPos.toFixed(3)),
+        };
+      })
+    : [];
+
+  let todayX = histEndX;
+  if (todayDayNum != null && actEndDay != null) {
+    if (todayDayNum >= actEndDay && hasRightSpan) {
+      todayX = xForRightDay(todayDayNum);
+    } else if (todayDayNum < actEndDay && actStartDay != null) {
+      if (todayDayNum <= actStartDay || actEndDay === actStartDay) {
+        todayX = 0;
+      } else {
+        todayX = Number((((todayDayNum - actStartDay) / (actEndDay - actStartDay)) * histEndX).toFixed(3));
+      }
+    }
+  }
+
+  let shadeRange = null;
+  if (hasPred && predMapped.length) {
+    const forecastStartX = predMapped[0].xPos;
+    const forecastEndX = predMapped[predMapped.length - 1].xPos;
+    if (forecastEndX > forecastStartX && forecastStartX > todayX) {
+      shadeRange = { x1: forecastStartX, x2: forecastEndX };
+    } else if (forecastEndX > todayX) {
+      const spanStart = Number((todayX + (forecastEndX - todayX) * 0.5).toFixed(3));
+      if (forecastEndX > spanStart) {
+        shadeRange = { x1: spanStart, x2: forecastEndX };
+      }
+    }
+  }
+
+  const combined = [...actMapped, ...predMapped];
+
+  const candidateTicks = [0];
+  if (histEndX >= 50) {
+    candidateTicks.push(Number((histEndX / 3).toFixed(3)), Number(((histEndX * 2) / 3).toFixed(3)));
+  } else {
+    candidateTicks.push(Number((histEndX / 2).toFixed(3)));
+  }
+  candidateTicks.push(histEndX);
+  if (hasPred && shadeRange && shadeRange.x2 > histEndX) {
+    candidateTicks.push(Number(((histEndX + shadeRange.x2) / 2).toFixed(3)), shadeRange.x2);
+  }
+  if (hasRightSpan) {
+    candidateTicks.push(100);
+  }
+
+  const minGap = 9;
+  const priceTicks = [todayX];
+  for (const tk of candidateTicks) {
+    const rounded = Number(tk.toFixed(3));
+    if (priceTicks.every((existing) => Math.abs(existing - rounded) >= minGap)) {
+      priceTicks.push(rounded);
+    }
+  }
+  priceTicks.sort((a, b) => a - b);
+
+  const formatPriceTick = (val) => {
+    if (Math.abs(val - todayX) < 0.05) return todayFormatted;
+    if (!combined.length) return '';
+    if (hasRightSpan && val > histEndX + 0.05 && actEndDay != null) {
+      let nearest = null;
+      let nearestDist = Infinity;
+      for (const pt of predMapped) {
+        const d = Math.abs(pt.xPos - val);
+        if (d < nearestDist) {
+          nearestDist = d;
+          nearest = pt;
+        }
+      }
+      if (nearest && nearestDist <= 1.0) {
+        return nearest.formatted_date || nearest.date || '';
+      }
+      const interpDay = Math.round(actEndDay + ((val - histEndX) / (100 - histEndX)) * (rightEndDay - actEndDay));
+      return formatDayNumLabel(interpDay);
+    }
+    let closest = combined[0];
+    let minDist = Math.abs(combined[0].xPos - val);
+    for (let i = 1; i < combined.length; i += 1) {
+      const d = Math.abs(combined[i].xPos - val);
+      if (d < minDist) {
+        minDist = d;
+        closest = combined[i];
+      }
+    }
+    return closest?.formatted_date || closest?.date || '';
+  };
+
+  return {
+    priceChartData: combined,
+    formatPriceTick,
+    priceTicks,
+    todayX,
+    todayFormatted,
+    shadeRange,
+    hasPred,
+  };
+}
+
 const MANDATORY_DISCLAIMER =
   'Predicted values are machine-learning estimates based on historical data and are not guaranteed future stock prices. Actual market prices may differ significantly. Technical indicators describe historical market conditions and should not be treated as guaranteed predictions or financial advice.';
 
@@ -57,13 +282,13 @@ function PriceForecastTooltip({ active, payload, currency, forecastPoints }) {
           <strong>{formatPrice(row.actual_price, currency)}</strong>
         </div>
       )}
-      {row.forecast_price != null && (isForecast || matchForecast) && (
+      {row.forecast_price != null && isForecast && (
         <div className="ta-tooltip-row">
           <span>Predicted Price:</span>
           <strong style={{ color: '#e879f9' }}>{formatPrice(row.forecast_price, currency)}</strong>
         </div>
       )}
-      {matchForecast && (
+      {isForecast && matchForecast && (
         <>
           <div className="ta-tooltip-row">
             <span>Daily Change:</span>
@@ -138,61 +363,19 @@ export function TechnicalReportContent({ report }) {
   const hasForecast = forecast?.status === 'ready' && (forecast?.points?.length || 0) > 0;
   const horizonDays = forecast?.points?.length || 0;
 
-  // Balanced Left 50% Historical / Right 50% Future layout using real un-stretched observations & predictions
-  const { priceChartData, formatPriceTick, priceTicks } = useMemo(() => {
-    const actualPts = rawCombined.filter((pt) => pt.segment === 'Actual');
-    const predPts = rawCombined.filter((pt) => pt.segment === 'Predicted');
+  const todayIso = getKolkataTodayIso();
 
-    let barsToShow = actualPts.length;
-    if (priceWindowMode === '1m') {
-      barsToShow = 22;
-    } else if (priceWindowMode === '3m') {
-      barsToShow = 65;
-    } else if (priceWindowMode === '6m') {
-      barsToShow = 130;
-    }
-
-    const slicedActual = actualPts.slice(-barsToShow);
-    const hasPred = hasForecast && predPts.length > 0 && slicedActual.length > 0;
-    const actSpanMax = hasPred ? 50 : 100;
-
-    const actMapped = slicedActual.map((pt, idx) => ({
-      ...pt,
-      xPos: slicedActual.length === 1 ? actSpanMax : (idx / (slicedActual.length - 1)) * actSpanMax,
-      // Anchor dashed forecast cleanly at the Today separator point without altering actual values
-      forecast_price: hasPred && idx === slicedActual.length - 1 ? pt.actual_price : null,
-    }));
-
-    const predMapped = hasPred
-      ? predPts.map((pt, idx) => ({
-          ...pt,
-          actual_price: null,
-          xPos: 50 + ((idx + 1) / predPts.length) * 50,
-        }))
-      : [];
-
-    const combined = [...actMapped, ...predMapped];
-
-    const formatter = (val) => {
-      if (!combined.length) return '';
-      let closest = combined[0];
-      let minDist = Math.abs(combined[0].xPos - val);
-      for (let i = 1; i < combined.length; i += 1) {
-        const d = Math.abs(combined[i].xPos - val);
-        if (d < minDist) {
-          minDist = d;
-          closest = combined[i];
-        }
-      }
-      return closest?.formatted_date || closest?.date || '';
-    };
-
-    const tickPositions = hasPred
-      ? [0, 16.5, 33.5, 50, 66.5, 83.5, 100]
-      : [0, 25, 50, 75, 100];
-
-    return { priceChartData: combined, formatPriceTick: formatter, priceTicks: tickPositions };
-  }, [rawCombined, priceWindowMode, horizonDays, hasForecast]);
+  // Balanced layout using Asia/Kolkata TODAY anchor and un-stretched actual/predicted observations
+  const { priceChartData, formatPriceTick, priceTicks, todayX, todayFormatted, shadeRange, hasPred } = useMemo(
+    () =>
+      buildForecastPriceChartModel({
+        rawCombined,
+        priceWindowMode,
+        hasForecast,
+        todayIso,
+      }),
+    [rawCombined, priceWindowMode, horizonDays, hasForecast, todayIso]
+  );
 
   const indicatorChartData = useMemo(() => {
     const actualPts = rawCombined.filter((pt) => pt.segment === 'Actual').slice(-130);
@@ -357,7 +540,7 @@ export function TechnicalReportContent({ report }) {
             <h3>Actual Stock Price vs. Future Forecast</h3>
             <p>
               Actual historical prices are shown as a solid blue line up to <strong>{lastActualFormatted}</strong>.
-              Estimated future prices appear as a dashed magenta line inside the shaded forecast zone.
+              Yellow dashed line marks today (<strong>{todayFormatted} IST</strong>), with model estimates shown inside the shaded forecast zone.
             </p>
           </div>
           <div className="ta-window-controls">
@@ -401,7 +584,7 @@ export function TechnicalReportContent({ report }) {
 
         <div className="ta-chart-box" style={{ height: 360 }}>
           <ResponsiveContainer width="100%" height="100%">
-            <ComposedChart data={priceChartData} margin={{ top: 28, right: 24, left: 12, bottom: 18 }}>
+            <ComposedChart data={priceChartData} margin={{ top: 28, right: 32, left: 12, bottom: 18 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#1c2b40" />
               <XAxis
                 dataKey="xPos"
@@ -412,7 +595,13 @@ export function TechnicalReportContent({ report }) {
                 stroke="#7588a3"
                 fontSize={11}
                 tickLine={false}
-                label={{ value: 'Left 50%: Historical Actuals · Right 50%: Future Model Estimates', position: 'insideBottom', offset: -10, fill: '#7e91ab', fontSize: 11 }}
+                label={{
+                  value: hasPred ? 'Historical Actuals · Today (IST) & Future Model Estimates' : 'Historical Actuals through Today (IST)',
+                  position: 'insideBottom',
+                  offset: -10,
+                  fill: '#7e91ab',
+                  fontSize: 11,
+                }}
               />
               <YAxis
                 stroke="#7588a3"
@@ -438,21 +627,22 @@ export function TechnicalReportContent({ report }) {
                 }
               />
               <Legend verticalAlign="top" height={34} wrapperStyle={{ fontSize: 12 }} />
-              {hasForecast && (
-                <ReferenceArea x1={50} x2={100} fill="#e879f9" fillOpacity={0.09} />
+              {shadeRange && (
+                <ReferenceArea x1={shadeRange.x1} x2={shadeRange.x2} fill="#e879f9" fillOpacity={0.09} />
               )}
-              {hasForecast && (
+              {priceChartData.length > 0 && (
                 <ReferenceLine
-                  x={50}
+                  x={todayX}
                   stroke="#fbbf24"
                   strokeWidth={2}
                   strokeDasharray="4 4"
                   label={{
-                    value: 'TODAY / PREDICTION STARTS',
+                    value: 'TODAY / FORECAST PERIOD',
                     position: 'top',
                     fill: '#fbbf24',
                     fontSize: 11,
                     fontWeight: 700,
+                    textAnchor: todayX >= 85 ? 'end' : todayX <= 15 ? 'start' : 'middle',
                   }}
                 />
               )}
@@ -465,7 +655,7 @@ export function TechnicalReportContent({ report }) {
                 dot={priceChartData.length <= 16 ? { r: 3, fill: '#38bdf8' } : false}
                 connectNulls={false}
               />
-              {hasForecast && (
+              {hasPred && (
                 <Line
                   type="monotone"
                   dataKey="forecast_price"
@@ -476,7 +666,7 @@ export function TechnicalReportContent({ report }) {
                   dot={(props) => {
                     const { cx, cy, payload } = props;
                     if (!payload || payload.segment !== 'Predicted') return null;
-                    return <circle key={payload.date} cx={cx} cy={cy} r={2.8} fill="#e879f9" />;
+                    return <circle key={payload.date} cx={cx} cy={cy} r={3.2} fill="#e879f9" />;
                   }}
                   connectNulls={false}
                 />

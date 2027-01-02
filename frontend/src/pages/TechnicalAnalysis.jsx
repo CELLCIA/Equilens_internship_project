@@ -36,6 +36,7 @@ import {
 } from 'recharts';
 import { useSearchParams } from 'react-router-dom';
 import api from '../services/api';
+import { buildForecastPriceChartModel, getKolkataTodayIso } from '../components/TechnicalReportModal';
 
 const PERIODS = ['1 Month', '3 Months', '6 Months', '1 Year', '5 Years'];
 const MARKETS = ['NASDAQ', 'NYSE', 'NSE', 'BSE'];
@@ -71,13 +72,13 @@ function PriceForecastTooltip({ active, payload, currency, forecastPoints }) {
           <strong>{formatPrice(row.actual_price, currency)}</strong>
         </div>
       )}
-      {row.forecast_price != null && (isForecast || row.actual_price == null || matchingForecast) && (
+      {row.forecast_price != null && isForecast && (
         <div className="ta-tooltip-row">
           <span>Predicted Price:</span>
           <strong className="text-purple">{formatPrice(row.forecast_price, currency)}</strong>
         </div>
       )}
-      {matchingForecast && (
+      {isForecast && matchingForecast && (
         <>
           <div className="ta-tooltip-row">
             <span>Predicted Daily Change:</span>
@@ -473,31 +474,25 @@ export default function TechnicalAnalysis() {
   const latestInd = analysis?.latest_indicators;
   const rawChartData = analysis?.combined_chart || [];
   const hasForecastOnMainChart = forecast?.status === 'ready' && (forecast?.points?.length || 0) > 0;
-  const chartData = (() => {
-    if (!hasForecastOnMainChart || !rawChartData.length) return rawChartData;
-    const actualPts = rawChartData.filter((d) => !d.is_forecast && d.actual_price != null);
-    const futurePts = rawChartData.filter((d) => d.is_forecast && d.forecast_price != null);
-    if (!actualPts.length || !futurePts.length) return rawChartData;
-    const out = actualPts.map((pt, i) => {
-      const xPos = actualPts.length === 1 ? 50 : (i / (actualPts.length - 1)) * 50;
-      const isJoin = i === actualPts.length - 1;
-      return {
-        ...pt,
-        xPos: Number(xPos.toFixed(3)),
-        forecast_price: isJoin ? pt.actual_price : null,
-      };
-    });
-    futurePts.forEach((fp, j) => {
-      const xPos = 50 + ((j + 1) / futurePts.length) * 50;
-      out.push({
-        ...fp,
-        xPos: Number(xPos.toFixed(3)),
-        actual_price: null,
-      });
-    });
-    return out;
-  })();
-  const mainChartLabelMap = Object.fromEntries(chartData.map((d) => [d.xPos, d.formatted_date]));
+  const todayIso = getKolkataTodayIso();
+  const {
+    priceChartData: chartData,
+    formatPriceTick,
+    priceTicks,
+    todayX,
+    todayFormatted,
+    shadeRange,
+    hasPred: hasFutureForecastOnMainChart,
+  } = useMemo(
+    () =>
+      buildForecastPriceChartModel({
+        rawCombined: rawChartData,
+        priceWindowMode: 'period',
+        hasForecast: hasForecastOnMainChart,
+        todayIso,
+      }),
+    [rawChartData, hasForecastOnMainChart, todayIso]
+  );
 
   const lastActualFormatted = meta?.latest_trading_date_formatted || null;
   const finalForecastFormatted =
@@ -1011,7 +1006,7 @@ export default function TechnicalAnalysis() {
                 <h2>Adjusted Close Price & Recursive Daily Forecast</h2>
                 <p>
                   Solid line shows actual {meta.price_basis} up to <strong>{meta.latest_trading_date_formatted}</strong>.
-                  Dashed purple line inside the shaded zone shows individual daily model estimates.
+                  Yellow dashed line marks today (<strong>{todayFormatted} IST</strong>), with daily model estimates inside the shaded zone.
                 </p>
               </div>
               <div className="ta-legend-pills">
@@ -1029,41 +1024,18 @@ export default function TechnicalAnalysis() {
 
             <div className="ta-chart-box" style={{ height: 370 }}>
               <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={chartData} margin={{ top: 24, right: 20, left: 6, bottom: 8 }}>
+                <ComposedChart data={chartData} margin={{ top: 24, right: 32, left: 6, bottom: 8 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#1c2b40" />
-                  {hasForecastOnMainChart ? (
-                    <XAxis
-                      dataKey="xPos"
-                      type="number"
-                      domain={[0, 100]}
-                      ticks={[0, 25, 50, 75, 100]}
-                      stroke="#6c7f99"
-                      fontSize={11}
-                      tickLine={false}
-                      tickFormatter={(val) => {
-                        if (Math.abs(val - 50) < 1 && lastActualFormatted) return lastActualFormatted;
-                        if (mainChartLabelMap[val]) return mainChartLabelMap[val];
-                        let best = null;
-                        let bestDist = Infinity;
-                        for (const pt of chartData) {
-                          const d = Math.abs((pt.xPos ?? 0) - val);
-                          if (d < bestDist) {
-                            bestDist = d;
-                            best = pt;
-                          }
-                        }
-                        return best?.formatted_date || '';
-                      }}
-                    />
-                  ) : (
-                    <XAxis
-                      dataKey="formatted_date"
-                      stroke="#6c7f99"
-                      fontSize={11}
-                      minTickGap={40}
-                      tickLine={false}
-                    />
-                  )}
+                  <XAxis
+                    dataKey="xPos"
+                    type="number"
+                    domain={[0, 100]}
+                    ticks={priceTicks}
+                    tickFormatter={formatPriceTick}
+                    stroke="#6c7f99"
+                    fontSize={11}
+                    tickLine={false}
+                  />
                   <YAxis
                     stroke="#6c7f99"
                     fontSize={11}
@@ -1080,30 +1052,22 @@ export default function TechnicalAnalysis() {
                     }
                   />
                   <Legend wrapperStyle={{ fontSize: 12, paddingTop: 6 }} />
-                  {hasForecastOnMainChart ? (
-                    <ReferenceArea x1={50} x2={100} fill="#8c78ff" fillOpacity={0.1} />
-                  ) : (
-                    lastActualFormatted && finalForecastFormatted && (
-                      <ReferenceArea
-                        x1={lastActualFormatted}
-                        x2={finalForecastFormatted}
-                        fill="#8c78ff"
-                        fillOpacity={0.1}
-                      />
-                    )
+                  {shadeRange && (
+                    <ReferenceArea x1={shadeRange.x1} x2={shadeRange.x2} fill="#8c78ff" fillOpacity={0.1} />
                   )}
-                  {(hasForecastOnMainChart || lastActualFormatted) && (
+                  {chartData.length > 0 && (
                     <ReferenceLine
-                      x={hasForecastOnMainChart ? 50 : lastActualFormatted}
+                      x={todayX}
                       stroke="#f59e0b"
                       strokeWidth={1.8}
                       strokeDasharray="4 4"
                       label={{
-                        value: 'TODAY / PREDICTION STARTS',
+                        value: 'TODAY / FORECAST PERIOD',
                         position: 'top',
                         fill: '#fbbf24',
                         fontSize: 10.5,
                         fontWeight: 700,
+                        textAnchor: todayX >= 85 ? 'end' : todayX <= 15 ? 'start' : 'middle',
                       }}
                     />
                   )}
@@ -1116,7 +1080,7 @@ export default function TechnicalAnalysis() {
                     dot={chartData.length <= 8 ? { r: 3, fill: '#8c78ff' } : false}
                     connectNulls={false}
                   />
-                  {forecast?.status === 'ready' && (
+                  {hasFutureForecastOnMainChart && (
                     <Line
                       type="monotone"
                       dataKey="forecast_price"
@@ -1124,7 +1088,7 @@ export default function TechnicalAnalysis() {
                       stroke="#d8b4fe"
                       strokeWidth={2.5}
                       strokeDasharray="6 4"
-                      dot={{ r: 2.5, fill: '#d8b4fe' }}
+                      dot={{ r: 3, fill: '#d8b4fe' }}
                       connectNulls={false}
                     />
                   )}

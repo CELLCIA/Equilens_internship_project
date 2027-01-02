@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import joblib
 import numpy as np
@@ -208,6 +209,113 @@ class TechnicalAnalysisService:
                 self._cache.clear()
         self._cache[key] = CachedEntry(expires_at=time.time() + self._cache_ttl_seconds, value=val)
 
+    @staticmethod
+    def _finite_pos(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        if not isinstance(val, (int, float, np.integer, np.floating)):
+            return None
+        f = float(val)
+        return f if math.isfinite(f) and f > 0 else None
+
+    @classmethod
+    def _recover_partial_latest_session(
+        cls,
+        frame: pd.DataFrame,
+        info: dict[str, Any],
+        fast_info: Any,
+    ) -> pd.DataFrame:
+        """Recover the real closing price for a trailing partial Yahoo bar without fabricating missing dates."""
+        if frame.empty or "Close" not in frame:
+            return frame
+
+        out = frame.copy()
+        info_dict = info if isinstance(info, dict) else {}
+
+        rm_price = cls._finite_pos(info_dict.get("regularMarketPrice"))
+        if rm_price is None:
+            rm_price = cls._finite_pos(get_fast_info_val(fast_info, "lastPrice"))
+
+        rmt_raw = info_dict.get("regularMarketTime")
+        rmt_epoch = (
+            float(rmt_raw)
+            if isinstance(rmt_raw, (int, float, np.integer, np.floating))
+            and not isinstance(rmt_raw, bool)
+            and float(rmt_raw) > 1_600_000_000
+            else None
+        )
+
+        tz_raw = (
+            info_dict.get("exchangeTimezoneName")
+            or get_fast_info_val(fast_info, "timezone")
+            or getattr(out.index, "tz", None)
+        )
+        tz_obj: Any = timezone.utc
+        if isinstance(tz_raw, str) and tz_raw.strip():
+            try:
+                tz_obj = ZoneInfo(tz_raw.strip())
+            except Exception:
+                tz_obj = timezone.utc
+        elif tz_raw is not None and not isinstance(tz_raw, (str, bool)):
+            tz_obj = tz_raw
+
+        rm_date_str = (
+            datetime.fromtimestamp(rmt_epoch, tz=tz_obj).strftime("%Y-%m-%d")
+            if rmt_epoch is not None
+            else None
+        )
+
+        last_idx = out.index[-1]
+        last_row_date = last_idx.strftime("%Y-%m-%d") if hasattr(last_idx, "strftime") else str(last_idx).split(" ")[0]
+        last_close = cls._finite_pos(out["Close"].iloc[-1])
+        last_adj = cls._finite_pos(out["Adj Close"].iloc[-1]) if "Adj Close" in out else None
+        last_open = cls._finite_pos(out["Open"].iloc[-1]) if "Open" in out else None
+        last_vol = cls._finite_pos(out["Volume"].iloc[-1]) if "Volume" in out else None
+
+        # 1. Trailing row has valid Close but missing Adj Close -> preserve latest trading session
+        if last_close is not None and "Adj Close" in out and last_adj is None:
+            out.iloc[-1, out.columns.get_loc("Adj Close")] = last_close
+            return out
+
+        # 2. Trailing row represents an active trading day whose Close/Adj Close returned NaN -> recover Yahoo quote price
+        if last_close is None and rm_price is not None and (last_open is not None or last_vol is not None):
+            fi_vol = cls._finite_pos(get_fast_info_val(fast_info, "lastVolume"))
+            date_matches = rm_date_str == last_row_date
+            vol_matches = last_vol is not None and fi_vol is not None and abs(last_vol - fi_vol) <= 1.0
+            if date_matches or vol_matches:
+                out.iloc[-1, out.columns.get_loc("Close")] = rm_price
+                if "Adj Close" in out and last_adj is None:
+                    out.iloc[-1, out.columns.get_loc("Adj Close")] = rm_price
+            return out
+
+        # 3. Verified latest session in regularMarketTime not yet appended to history()
+        if (
+            rm_date_str is not None
+            and rm_price is not None
+            and rm_date_str > last_row_date
+            and cls._finite_pos(info_dict.get("regularMarketOpen")) is not None
+            and cls._finite_pos(info_dict.get("regularMarketVolume")) is not None
+        ):
+            new_row = {col: np.nan for col in out.columns}
+            new_row["Close"] = rm_price
+            if "Adj Close" in new_row:
+                new_row["Adj Close"] = rm_price
+            if "Open" in new_row:
+                new_row["Open"] = cls._finite_pos(info_dict.get("regularMarketOpen"))
+            if "High" in new_row:
+                new_row["High"] = cls._finite_pos(info_dict.get("regularMarketDayHigh")) or rm_price
+            if "Low" in new_row:
+                new_row["Low"] = cls._finite_pos(info_dict.get("regularMarketDayLow")) or rm_price
+            if "Volume" in new_row:
+                new_row["Volume"] = cls._finite_pos(info_dict.get("regularMarketVolume")) or 0
+            try:
+                tz_idx = getattr(out.index, "tz", None)
+                new_ts = pd.Timestamp(rm_date_str).tz_localize(tz_idx) if tz_idx is not None else pd.Timestamp(rm_date_str)
+            except Exception:
+                new_ts = pd.Timestamp(rm_date_str)
+            out = pd.concat([out, pd.DataFrame([new_row], index=[new_ts])])
+        return out
+
     def fetch_historical_data(self, ticker: str, market: str, period: str = "1 Year") -> dict[str, Any]:
         """Retrieve clean chronological OHLCV + Adj Close market data from Yahoo Finance via yfinance."""
         if period not in SUPPORTED_PERIODS:
@@ -218,7 +326,8 @@ class TechnicalAnalysisService:
         symbol = provider_symbol(clean_ticker, market_upper)
         fetch_period = SUPPORTED_PERIODS[period]["fetch_period"]
 
-        cache_key = ("yf_hist", symbol, market_upper, fetch_period)
+        ist_today = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+        cache_key = ("yf_hist", symbol, market_upper, fetch_period, ist_today)
         cached = self._cache_get(cache_key)
         if cached is not None:
             return cached
@@ -234,12 +343,13 @@ class TechnicalAnalysisService:
 
         currency = get_fast_info_val(fast_info, "currency")
         company_name = clean_ticker
+        info: dict[str, Any] = {}
         try:
             info = stock.info or {}
             company_name = info.get("longName") or info.get("shortName") or clean_ticker
             currency = currency or info.get("currency")
         except Exception:
-            pass
+            info = {}
 
         frame = pd.DataFrame()
         try:
@@ -254,6 +364,8 @@ class TechnicalAnalysisService:
 
         if frame.empty or ("Adj Close" not in frame and "Close" not in frame):
             raise LookupError(f"No historical market data available for '{clean_ticker}' on {market_upper}.")
+
+        frame = self._recover_partial_latest_session(frame, info, fast_info)
 
         # Determine primary price column: prefer Adj Close wherever available
         price_basis = "Adj Close"

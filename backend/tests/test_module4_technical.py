@@ -457,3 +457,88 @@ def test_predefined_conditions_and_plain_language_mapping():
     assert sig_mix["overall_trend"] == "Mixed Signals"
     codes_mix = {c["code"] for c in sig_mix["detected_conditions"]}
     assert "conflicting_signals" in codes_mix
+
+
+@patch("yfinance.Ticker")
+def test_fetch_historical_data_recovers_partial_latest_session_without_fabricating_holidays(mock_ticker_cls):
+    svc = get_technical_service()
+    svc._cache.clear()
+
+    # Build 220 trading bars ending 2026-12-31, plus a 2027-01-01 partial bar with Close/Adj Close = NaN
+    dates = list(pd.bdate_range(end="2026-12-31", periods=220)) + [pd.Timestamp("2027-01-01")]
+    df_nse = pd.DataFrame(
+        {
+            "Open": [1080.0 + i * 0.1 for i in range(len(dates))],
+            "High": [1095.0 + i * 0.1 for i in range(len(dates))],
+            "Low": [1072.0 + i * 0.1 for i in range(len(dates))],
+            "Close": [1086.0 + i * 0.1 for i in range(220)] + [float("nan")],
+            "Adj Close": [1086.0 + i * 0.1 for i in range(220)] + [float("nan")],
+            "Volume": [3_500_000] * 220 + [4_048_294],
+        },
+        index=pd.DatetimeIndex(dates).tz_localize("Asia/Kolkata"),
+    )
+
+    mock_stock = MagicMock()
+    mock_fast = MagicMock()
+    fast_map = {
+        "exchange": "NSI",
+        "currency": "INR",
+        "lastPrice": 1074.0,
+        "lastVolume": 4_048_294,
+        "timezone": "Asia/Kolkata",
+    }
+    mock_fast.get.side_effect = lambda k: fast_map.get(k)
+    mock_stock.fast_info = mock_fast
+    mock_stock.info = {
+        "longName": "Infosys Limited",
+        "currency": "INR",
+        "exchangeTimezoneName": "Asia/Kolkata",
+        "regularMarketTime": int(datetime(2027, 1, 1, 15, 39, tzinfo=timezone.utc).timestamp()) - 19800,
+        "regularMarketPrice": 1074.0,
+        "regularMarketVolume": 4_048_294,
+    }
+    mock_stock.history.return_value = df_nse
+    mock_ticker_cls.return_value = mock_stock
+
+    analysis = svc.analyze_stock("INFY", market="NSE", period="1 Year")
+    assert analysis["meta"]["latest_trading_date"] == "2027-01-01"
+    assert analysis["meta"]["latest_actual_price"] == 1074.0
+    assert analysis["historical_series"][-1]["date"] == "2027-01-01"
+    assert analysis["forecast"]["points"][0]["date"] > "2027-01-02"
+
+    # US market closed on Jan 1 (last bar 2026-12-31, regularMarketTime 2026-12-31 EST) must NOT fabricate 2027-01-01
+    svc._cache.clear()
+    us_dates = pd.bdate_range(end="2026-12-31", periods=220)
+    df_us = pd.DataFrame(
+        {
+            "Open": [335.0] * len(us_dates),
+            "High": [340.0] * len(us_dates),
+            "Low": [332.0] * len(us_dates),
+            "Close": [337.33] * len(us_dates),
+            "Adj Close": [337.33] * len(us_dates),
+            "Volume": [26_279_100] * len(us_dates),
+        },
+        index=pd.DatetimeIndex(us_dates).tz_localize("America/New_York"),
+    )
+    us_fast_map = {
+        "exchange": "NMS",
+        "currency": "USD",
+        "lastPrice": 337.33,
+        "lastVolume": 26_279_100,
+        "timezone": "America/New_York",
+    }
+    mock_fast.get.side_effect = lambda k: us_fast_map.get(k)
+    mock_stock.info = {
+        "longName": "Apple Inc.",
+        "currency": "USD",
+        "exchangeTimezoneName": "America/New_York",
+        "regularMarketTime": int(datetime(2026, 12, 31, 21, 0, tzinfo=timezone.utc).timestamp()),
+        "regularMarketPrice": 337.33,
+        "regularMarketVolume": 26_279_100,
+    }
+    mock_stock.history.return_value = df_us
+
+    us_analysis = svc.analyze_stock("AAPL", market="NASDAQ", period="1 Year")
+    assert us_analysis["meta"]["latest_trading_date"] == "2026-12-31"
+    assert us_analysis["historical_series"][-1]["date"] == "2026-12-31"
+    assert us_analysis["forecast"]["points"][0]["date"] == "2027-01-04"
